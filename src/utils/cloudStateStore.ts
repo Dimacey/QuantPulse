@@ -3,16 +3,18 @@ import fs from 'node:fs/promises';
 import path from 'node:path';
 import { isDevAutoUnlockEligible } from './aiAccessPolicy';
 import { createInitialAutonomousState, normalizeAutonomousState } from './autonomousEngine';
-import type { AutonomousBotState } from './types';
+import type { AutonomousBotState, StorageDriver } from './types';
 
 const GCS_BUCKET_RE = /^[a-z0-9][a-z0-9._-]{1,61}[a-z0-9]$/;
 const GCS_OBJECT_RE = /^[A-Za-z0-9._/-]{1,128}$/;
 
 export interface StorageBackendConfig {
-  driver: 'gcs' | 'local_file';
+  driver: StorageDriver;
   bucketName: string | null;
   objectName: string;
   localFilePath: string;
+  upstashUrl?: string | null;
+  upstashToken?: string | null;
 }
 
 export function safeSecretEqual(expected: string, provided: string): boolean {
@@ -23,7 +25,7 @@ export function safeSecretEqual(expected: string, provided: string): boolean {
 
 export function resolveStorageBackend(env: NodeJS.ProcessEnv = process.env): StorageBackendConfig {
   const rawBucket = (env.GCS_STATE_BUCKET ?? '').trim();
-  const rawObject = (env.GCS_STATE_OBJECT ?? 'quantpulse-state.json').trim();
+  const rawObject = (env.UPSTASH_STATE_KEY ?? env.GCS_STATE_OBJECT ?? 'quantpulse-state.json').trim();
   const objectName =
     GCS_OBJECT_RE.test(rawObject) && !rawObject.includes('..') && !rawObject.startsWith('/')
       ? rawObject
@@ -35,6 +37,26 @@ export function resolveStorageBackend(env: NodeJS.ProcessEnv = process.env): Sto
   const safeLocalPath = resolvedLocal.startsWith(baseDir + path.sep)
     ? resolvedLocal
     : path.join(baseDir, 'quantpulse-state.json');
+
+  const rawUpstashUrl = (env.UPSTASH_REDIS_REST_URL ?? '').trim();
+  const rawUpstashToken = (env.UPSTASH_REDIS_REST_TOKEN ?? '').trim();
+  if (rawUpstashUrl && rawUpstashToken) {
+    try {
+      const parsed = new URL(rawUpstashUrl);
+      if (parsed.protocol === 'https:' || (parsed.protocol === 'http:' && (parsed.hostname === '127.0.0.1' || parsed.hostname === 'localhost'))) {
+        return {
+          driver: 'upstash_redis',
+          bucketName: parsed.hostname,
+          objectName,
+          localFilePath: safeLocalPath,
+          upstashUrl: parsed.origin,
+          upstashToken: rawUpstashToken,
+        };
+      }
+    } catch {
+      // невалідний UPSTASH_REDIS_REST_URL — переходимо до наступного драйвера
+    }
+  }
 
   if (rawBucket && GCS_BUCKET_RE.test(rawBucket)) {
     return {
@@ -154,6 +176,38 @@ function serializeIo<T>(fn: () => Promise<T>): Promise<T> {
 
 export async function readAutonomousState(cfg: StorageBackendConfig): Promise<AutonomousBotState> {
   return serializeIo(async () => {
+    if (cfg.driver === 'upstash_redis' && cfg.upstashUrl && cfg.upstashToken) {
+      const controller = new AbortController();
+      const timer = setTimeout(() => controller.abort(), 6000);
+      try {
+        const resp = await fetch(cfg.upstashUrl, {
+          method: 'POST',
+          headers: {
+            Authorization: `Bearer ${cfg.upstashToken}`,
+            'Content-Type': 'application/json; charset=utf-8',
+          },
+          body: JSON.stringify(['GET', cfg.objectName]),
+          signal: controller.signal,
+        });
+        if (!resp.ok) {
+          throw new Error(`Upstash GET HTTP ${resp.status}`);
+        }
+        const data = (await resp.json()) as { result?: string | null; error?: string };
+        if (data.error) {
+          throw new Error(`Upstash GET error: ${data.error}`);
+        }
+        if (!data.result || typeof data.result !== 'string') {
+          return createInitialAutonomousState();
+        }
+        return normalizeAutonomousState(JSON.parse(data.result));
+      } catch (err) {
+        console.error('Помилка читання стану з Upstash Redis:', err);
+        throw err;
+      } finally {
+        clearTimeout(timer);
+      }
+    }
+
     if (cfg.driver === 'gcs' && cfg.bucketName) {
       try {
         const token = await getGcpAccessToken();
@@ -202,6 +256,32 @@ export async function writeAutonomousState(
 ): Promise<void> {
   return serializeIo(async () => {
     const payload = JSON.stringify(state, null, 2);
+
+    if (cfg.driver === 'upstash_redis' && cfg.upstashUrl && cfg.upstashToken) {
+      const controller = new AbortController();
+      const timer = setTimeout(() => controller.abort(), 8000);
+      try {
+        const resp = await fetch(cfg.upstashUrl, {
+          method: 'POST',
+          headers: {
+            Authorization: `Bearer ${cfg.upstashToken}`,
+            'Content-Type': 'application/json; charset=utf-8',
+          },
+          body: JSON.stringify(['SET', cfg.objectName, payload]),
+          signal: controller.signal,
+        });
+        if (!resp.ok) {
+          throw new Error(`Upstash SET HTTP ${resp.status}`);
+        }
+        const data = (await resp.json()) as { result?: string; error?: string };
+        if (data.error) {
+          throw new Error(`Upstash SET error: ${data.error}`);
+        }
+        return;
+      } finally {
+        clearTimeout(timer);
+      }
+    }
 
     if (cfg.driver === 'gcs' && cfg.bucketName) {
       const token = await getGcpAccessToken();

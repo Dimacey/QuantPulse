@@ -281,7 +281,8 @@ export function NotificationsView({
     }
   };
 
-  const isCloudBucket = serverStatus?.storageDriver === 'gcs';
+  const isCloudBucket =
+    serverStatus?.storageDriver === 'gcs' || serverStatus?.storageDriver === 'upstash_redis';
 
   return (
     <div className="space-y-6">
@@ -446,7 +447,7 @@ export function NotificationsView({
                 <HardDrive className="h-4 w-4 text-sky-400" />
               )}
               <h2 className="text-sm font-semibold text-slate-900 dark:text-slate-100">
-                Автономний 24/7 бот (Cloud Storage + Scheduler)
+                Автономний 24/7 бот (Хмарне сховище + Планувальник)
               </h2>
             </div>
             <div className="flex items-center gap-2">
@@ -471,13 +472,15 @@ export function NotificationsView({
           </div>
 
           <p className="text-xs text-slate-600 dark:text-slate-400 leading-relaxed">
-            Увесь стан бота (параметри стратегії, відкриті угоди, історія та cooldown сигналів) зберігається в одному JSON-файлі у безкоштовному шарі{' '}
+            Увесь стан бота (параметри стратегії, відкриті угоди, історія та cooldown сигналів) зберігається в одному JSON-обʼєкті у безкоштовному шарі{' '}
             <strong className="text-slate-800 dark:text-slate-200">
-              {isCloudBucket
-                ? `Google Cloud Storage (${serverStatus?.bucketName})`
-                : 'локального сховища (.data/autonomous-state.json)'}
+              {serverStatus?.storageDriver === 'upstash_redis'
+                ? `Upstash Redis (${serverStatus?.bucketName ?? 'Cloud REST'})`
+                : serverStatus?.storageDriver === 'gcs'
+                  ? `Google Cloud Storage (${serverStatus?.bucketName})`
+                  : 'локального сховища (.data/autonomous-state.json)'}
             </strong>
-            . Під час пауз між викликами планувальника сервер засинає на <code className="font-mono">minScale: 0</code> (0 витрат).
+            . Під час пауз між викликами планувальника безкоштовний сервер засинає без жодних витрат.
           </p>
 
           {/* Зведення серверного портфеля */}
@@ -536,7 +539,7 @@ export function NotificationsView({
                   onChange={(e) =>
                     onUpdateNotifications({ ...notifications, cronWebhookSecret: e.target.value })
                   }
-                  placeholder="Введіть CRON_SECRET для керування у Cloud Run"
+                  placeholder="Введіть CRON_SECRET для керування 24/7 ботом"
                   className="flex-1 rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 px-3 py-1.5 font-mono text-slate-900 dark:text-slate-100"
                 />
                 <button

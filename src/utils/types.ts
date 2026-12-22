@@ -428,11 +428,13 @@ export interface AutonomousBotState {
   updatedAt: number;
 }
 
+export type StorageDriver = 'gcs' | 'upstash_redis' | 'local_file';
+
 export interface AutonomousStatusResponse {
   ok: true;
   authorized: boolean;
   requiresSecret: boolean;
-  storageDriver: 'gcs' | 'local_file';
+  storageDriver: StorageDriver;
   bucketName: string | null;
   objectName: string;
   enabled: boolean;

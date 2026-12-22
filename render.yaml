@@ -1,0 +1,26 @@
+services:
+  - type: web
+    name: quantpulse-binance
+    runtime: node
+    plan: free
+    region: frankfurt
+    buildCommand: npm ci --include=dev && npm run build
+    startCommand: npm start
+    healthCheckPath: /api/health
+    envVars:
+      - key: NODE_ENV
+        value: production
+      - key: GUEST_STRICT_MODE
+        value: "true"
+      - key: GEMINI_MODEL_PRIMARY
+        value: gemini-helium
+      - key: GEMINI_MODEL_FALLBACK
+        value: gemini-3.5-flash-lite
+      - key: UPSTASH_STATE_KEY
+        value: quantpulse-state.json
+      - key: CRON_SECRET
+        generateValue: true
+      - key: UPSTASH_REDIS_REST_URL
+        sync: false
+      - key: UPSTASH_REDIS_REST_TOKEN
+        sync: false

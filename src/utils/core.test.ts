@@ -1,6 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs/promises';
+import http from 'node:http';
 import os from 'node:os';
 import path from 'node:path';
 import { isValidAsciiApiKey, resolveAiAccessPolicy } from './aiAccessPolicy';
@@ -2030,4 +2031,60 @@ test('sanitizeTabViews, mergeTabAnalytics і normalizeAutonomousState перси
     now: 1_760_000_060_000,
   });
   assert.deepEqual(tickRes.nextState.analytics?.tabViews, merged.tabViews);
+});
+
+test('Upstash Redis REST драйвер (resolveStorageBackend + read/write) працює без зовнішніх залежностей і зберігає стан', async () => {
+  const kv = new Map<string, string>();
+  const mockServer = http.createServer(async (req, res) => {
+    if (req.headers.authorization !== 'Bearer test-upstash-token') {
+      res.statusCode = 401;
+      res.end(JSON.stringify({ error: 'Unauthorized' }));
+      return;
+    }
+    let body = '';
+    for await (const chunk of req) {
+      body += chunk;
+    }
+    const cmd = JSON.parse(body) as string[];
+    res.setHeader('Content-Type', 'application/json');
+    if (cmd[0] === 'GET') {
+      res.end(JSON.stringify({ result: kv.get(cmd[1]) ?? null }));
+      return;
+    }
+    if (cmd[0] === 'SET') {
+      kv.set(cmd[1], cmd[2]);
+      res.end(JSON.stringify({ result: 'OK' }));
+      return;
+    }
+    res.statusCode = 400;
+    res.end(JSON.stringify({ error: 'Unsupported command' }));
+  });
+
+  await new Promise<void>((resolve) => mockServer.listen(0, '127.0.0.1', resolve));
+  try {
+    const addr = mockServer.address();
+    assert.ok(addr && typeof addr !== 'string');
+    const cfg = resolveStorageBackend({
+      UPSTASH_REDIS_REST_URL: `http://127.0.0.1:${addr.port}`,
+      UPSTASH_REDIS_REST_TOKEN: 'test-upstash-token',
+      UPSTASH_STATE_KEY: '../bad-key',
+    } as unknown as NodeJS.ProcessEnv);
+
+    assert.equal(cfg.driver, 'upstash_redis');
+    assert.equal(cfg.bucketName, '127.0.0.1');
+    assert.equal(cfg.objectName, 'quantpulse-state.json');
+
+    const emptyLoaded = await readAutonomousState(cfg);
+    assert.equal(emptyLoaded.enabled, false);
+
+    emptyLoaded.enabled = true;
+    emptyLoaded.analytics = { tabViews: { scanner: 3, terminal: 5 }, updatedAt: 1_760_000_000_000 };
+    await writeAutonomousState(cfg, emptyLoaded);
+
+    const reloaded = await readAutonomousState(cfg);
+    assert.equal(reloaded.enabled, true);
+    assert.deepEqual(reloaded.analytics?.tabViews, { scanner: 3, terminal: 5 });
+  } finally {
+    await new Promise<void>((resolve) => mockServer.close(() => resolve()));
+  }
 });

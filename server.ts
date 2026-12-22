@@ -1432,7 +1432,9 @@ async function createServer() {
       res.status(503).json({
         ok: false,
         error:
-          'Не вдалося прочитати стан із Google Cloud Storage. Перевірте GCS_STATE_BUCKET та права сервісного акаунту.',
+          storageBackend.driver === 'upstash_redis'
+            ? 'Не вдалося прочитати стан з Upstash Redis. Перевірте UPSTASH_REDIS_REST_URL та UPSTASH_REDIS_REST_TOKEN.'
+            : 'Не вдалося прочитати стан із Google Cloud Storage. Перевірте GCS_STATE_BUCKET та права сервісного акаунту.',
       });
     }
   });

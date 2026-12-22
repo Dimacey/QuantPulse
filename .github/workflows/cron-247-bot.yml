@@ -1,0 +1,43 @@
+name: 24/7 Autonomous Bot Cron
+
+on:
+  schedule:
+    - cron: '*/5 * * * *'
+  workflow_dispatch:
+
+concurrency:
+  group: quantpulse-247-cron
+  cancel-in-progress: false
+
+jobs:
+  cron-scan:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Виклик /api/bot/cron-scan на сервері
+        env:
+          BOT_APP_URL: ${{ secrets.BOT_APP_URL }}
+          CRON_SECRET: ${{ secrets.CRON_SECRET }}
+        run: |
+          if [ -z "$BOT_APP_URL" ] || [ -z "$CRON_SECRET" ]; then
+            echo "Пропущено: додайте секрети BOT_APP_URL та CRON_SECRET у GitHub (Settings -> Secrets and variables -> Actions)."
+            exit 0
+          fi
+
+          TARGET_URL="${BOT_APP_URL%/}/api/bot/cron-scan"
+          echo "Запуск 24/7 тику для $TARGET_URL"
+
+          RESPONSE=$(curl --fail-with-body -sS --max-time 95 --retry 2 --retry-delay 10 \
+            -X POST "$TARGET_URL" \
+            -H "Content-Type: application/json" \
+            -H "x-cron-secret: $CRON_SECRET" \
+            -d '{"useStoredConfig":true}')
+
+          echo "$RESPONSE" | node -e '
+            const fs = require("fs");
+            const data = JSON.parse(fs.readFileSync(0, "utf8"));
+            if (!data.ok) {
+              console.error("Помилка відповіді тику:", data);
+              process.exit(1);
+            }
+            console.log("Тік успішний:", data.summaryUk || "OK");
+          '

@@ -18,6 +18,7 @@ import type {
   PaperPosition,
   PortfolioState,
   SignalAnalysis,
+  StorageDriver,
   TabAnalyticsState,
   Timeframe,
   TradeOrderOverride,
@@ -560,7 +561,7 @@ export function runAutonomousBotTick(params: {
 
 export function maskAutonomousStateForClient(params: {
   state: AutonomousBotState;
-  storageDriver: 'gcs' | 'local_file';
+  storageDriver: StorageDriver;
   bucketName: string | null;
   objectName: string;
   requiresSecret: boolean;
