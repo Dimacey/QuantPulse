@@ -1,0 +1,6 @@
+{
+  "name": "QuantPulse — Симулятор трейдинг-бота Binance",
+  "description": "Інтелектуальний симулятор трейдинг-бота Binance (Спот і Фʼючерси) з багатофакторним аналітичним ядром конфлюенсу, бектестером, паперовою торгівлею та сповіщеннями у Telegram.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

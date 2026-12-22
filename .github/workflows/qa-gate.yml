@@ -1,0 +1,97 @@
+name: QA Gate
+
+on:
+  push:
+    branches: [main, master]
+  pull_request:
+    branches: [main, master]
+
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 20
+          cache: npm
+
+      - name: Встановлення залежностей
+        run: npm ci --no-audit --no-fund
+
+      - name: Юніт-тести
+        run: npm test
+
+      - name: Перевірка типів TypeScript
+        run: npm run lint
+
+      - name: Виробнича збірка та гігієна бандла
+        run: |
+          npm run build
+          test ! -d dist/assets/aistudio
+          if grep -q "assets/aistudio" dist/sw.js; then
+            echo "Помилка: у dist/sw.js знайдено assets/aistudio" >&2
+            exit 1
+          fi
+
+      - name: Перевірка продакшн-сервера та гостьового режиму
+        run: |
+          NODE_ENV=production GUEST_STRICT_MODE=true node dist-server/server.js &
+          SERVER_PID=$!
+          trap "kill $SERVER_PID || true" EXIT
+          sleep 2
+
+          HEALTH=$(curl -fsS http://127.0.0.1:3000/api/health)
+          echo "$HEALTH"
+          echo "$HEALTH" | grep -q '"guestStrictMode":true'
+          echo "$HEALTH" | grep -q '"devAutoUnlock":false'
+
+          curl -fsS http://127.0.0.1:3000/ | grep -q "QuantPulse"
+
+          PING_CODE=$(curl -s -o /dev/null -w "%{http_code}" -X POST http://127.0.0.1:3000/api/ai/ping-key -H "Content-Type: application/json" -d '{"apiKey":""}')
+          test "$PING_CODE" -eq 400
+
+          CYR_CODE=$(curl -s -o /dev/null -w "%{http_code}" -X POST http://127.0.0.1:3000/api/ai/ping-key -H "Content-Type: application/json" -d '{"apiKey":"тест-ключ"}')
+          test "$CYR_CODE" -eq 400
+
+          EXPLAIN_RESP=$(curl -fsS -X POST http://127.0.0.1:3000/api/ai/explain-setup \
+            -H "Content-Type: application/json" \
+            -d '{"analysis":{"symbol":"BTCUSDT","marketMode":"futures","timeframe":"15m","higherTimeframe":"1h","timestamp":1760000000,"price":92000,"change24hPct":1.2,"regime":"consolidation","regimeLabel":"Консолідація","adx":18,"atr":850,"atrPct":0.92,"rsi":52,"macdHistogram":12,"takerBuyRatio":0.55,"volumeSpikeRatio":1.3,"orderBookImbalance":0.1,"fundingRatePct":0.01,"direction":"LONG","confidenceScore":72,"lifecycle":"CONFIRMED_LONG","entryPrice":92000,"stopLoss":90725,"takeProfit1":93785,"takeProfit2":95060,"riskRewardRatio":2.4,"factors":[],"summaryUk":"Тест","dataSource":"offline_sim"}}')
+          echo "$EXPLAIN_RESP" | grep -q '"engine":"guest_strict_offline"'
+
+          curl -fsS -X POST http://127.0.0.1:3000/api/analytics/tab -H "Content-Type: application/json" -d '{"tab":"terminal"}' | grep -q '"tracked":true'
+          curl -fsS http://127.0.0.1:3000/api/analytics/summary | grep -q '"persistent":true'
+
+      - name: E2E перевірка UI у Playwright (1440x900 і 375x812)
+        run: |
+          npm install --no-save playwright
+          npx playwright install chromium
+          NODE_ENV=production GUEST_STRICT_MODE=true node dist-server/server.js &
+          SERVER_PID=$!
+          trap "kill $SERVER_PID || true" EXIT
+          sleep 2
+
+          node -e '
+            const { chromium } = require("playwright");
+            (async () => {
+              const browser = await chromium.launch();
+              for (const vp of [{ width: 1440, height: 900 }, { width: 375, height: 812 }]) {
+                const page = await browser.newPage({ viewport: vp });
+                const errors = [];
+                page.on("pageerror", (e) => errors.push(e.message));
+                await page.goto("http://127.0.0.1:3000", { waitUntil: "networkidle" });
+                const overflow = await page.evaluate(() => document.documentElement.scrollWidth > window.innerWidth);
+                if (overflow) throw new Error("Horizontal overflow on " + vp.width);
+                if (errors.length) throw new Error("Console errors: " + errors.join("; "));
+                await page.getByRole("button", { name: "Термінал" }).first().click();
+                await page.getByRole("button", { name: "Бектест" }).first().click();
+                await page.getByRole("button", { name: "Симулятор" }).first().click();
+                await page.getByRole("button", { name: "Сповіщення" }).first().click();
+                await page.getByRole("button", { name: /Налаштування Gemini API-ключа/ }).first().click();
+                await page.getByRole("button", { name: /Закрити вікно API-ключа/ }).click();
+                await page.close();
+              }
+              await browser.close();
+            })();
+          '

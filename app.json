@@ -1,0 +1,32 @@
+{
+  "name": "quantpulse-binance",
+  "description": "QuantPulse — інтелектуальний симулятор трейдинг-бота Binance (Спот і Фʼючерси) з багатофакторним аналізом та сповіщеннями у Telegram.",
+  "options": {
+    "allow-unauthenticated": true,
+    "port": 3000,
+    "http2": false,
+    "memory": "512Mi",
+    "cpu": "1"
+  },
+  "env": {
+    "NODE_ENV": {
+      "value": "production"
+    },
+    "GUEST_STRICT_MODE": {
+      "value": "true"
+    },
+    "GEMINI_MODEL_PRIMARY": {
+      "value": "gemini-helium"
+    },
+    "GEMINI_MODEL_FALLBACK": {
+      "value": "gemini-3.5-flash-lite"
+    },
+    "GCS_STATE_BUCKET": {
+      "description": "Назва бакета Google Cloud Storage (Always Free у регіоні us-central1) для 24/7 стану бота",
+      "required": false
+    },
+    "GCS_STATE_OBJECT": {
+      "value": "quantpulse-state.json"
+    }
+  }
+}
