@@ -17,6 +17,8 @@ import {
   runAutonomousBotTick,
   sanitizeBotConfig,
   sanitizePortfolioState,
+  shouldPersistAwakeTickResult,
+  shouldRunAwakeAutonomousCheck,
   VALID_SPA_TABS,
   type PositionCatchupBars,
 } from './src/utils/autonomousEngine';
@@ -644,6 +646,20 @@ async function createServer() {
 
   const storageBackend = resolveStorageBackend();
 
+  // Серіалізуємо читання/запис автономного стану (cron, ручний run-now, sync, ws_awake та аналітика вкладок),
+  // щоб виключити гонки й перезапис позицій у Upstash Redis / GCS.
+  let autonomousStateChain: Promise<unknown> = Promise.resolve();
+  const withAutonomousLock = <T>(fn: () => Promise<T>): Promise<T> => {
+    const next = autonomousStateChain.then(fn, fn);
+    autonomousStateChain = next.then(
+      () => undefined,
+      () => undefined,
+    );
+    return next;
+  };
+  let cachedAutonomousEnabledHint: boolean | null = null;
+  let lastAwakeAutoCheckAt = 0;
+
   // Легка персистентна безкукова аналітика переглядів вкладок SPA (з коалесцентним записом)
   let cachedAnalyticsBase: TabAnalyticsState | null = null;
   const pendingTabDeltas = new Map<string, number>();
@@ -681,9 +697,10 @@ async function createServer() {
     const deltas = snapshotPendingDeltas();
     if (Object.keys(deltas).length === 0) return;
 
-    tabFlushInFlight = (async () => {
+    tabFlushInFlight = withAutonomousLock(async () => {
       try {
         const current = await readAutonomousState(storageBackend);
+        cachedAutonomousEnabledHint = current.enabled;
         const nextAnalytics = mergeTabAnalytics(current.analytics, deltas, Date.now());
         await writeAutonomousState(storageBackend, {
           ...current,
@@ -694,7 +711,7 @@ async function createServer() {
       } catch {
         // Залишаємо незбережені дельти у пам'яті для наступної спроби
       }
-    })();
+    });
 
     try {
       await tabFlushInFlight;
@@ -774,6 +791,191 @@ async function createServer() {
       }
     }
   };
+
+  const executeServerAutonomousCycle = (options: {
+    source: 'http_cron' | 'http_manual' | 'ws_awake';
+    useStoredConfig?: boolean;
+    body?: Record<string, unknown>;
+  }) =>
+    withAutonomousLock(async () => {
+      const savedState = await readAutonomousState(storageBackend);
+      cachedAutonomousEnabledHint = savedState.enabled;
+
+      if (options.source === 'ws_awake' && !savedState.enabled) {
+        return {
+          skipped: true as const,
+          scanned: 0,
+          triggeredSignals: [] as SignalAnalysis[],
+          openedPositions: [],
+          closedTrades: [],
+          telegramSent: 0,
+          summaryUk: '24/7 режим вимкнено.',
+          nextState: savedState,
+        };
+      }
+
+      const body = options.body ?? {};
+      const useStoredConfig = options.useStoredConfig !== false;
+      const mergedConfig = useStoredConfig
+        ? savedState.botConfig
+        : sanitizeBotConfig({
+            ...savedState.botConfig,
+            ...(Array.isArray(body.symbols) ? { watchlist: body.symbols } : {}),
+            ...(body.marketMode ? { marketMode: body.marketMode as MarketMode } : {}),
+            ...(body.timeframe ? { timeframe: body.timeframe as Timeframe } : {}),
+            ...(body.minConfidence !== undefined ? { minConfidence: Number(body.minConfidence) } : {}),
+            ...(body.cooldownMinutes !== undefined
+              ? { cooldownMinutes: Number(body.cooldownMinutes) }
+              : {}),
+            ...(body.frvpPrecision ? { frvpPrecision: parseFrvpPrecision(body.frvpPrecision) } : {}),
+            ...(body.antiManipulationEnabled !== undefined
+              ? { antiManipulationEnabled: body.antiManipulationEnabled !== false }
+              : {}),
+            ...(body.mtfStrictGate !== undefined ? { mtfStrictGate: body.mtfStrictGate === true } : {}),
+          });
+
+      const workingState = {
+        ...savedState,
+        botConfig: mergedConfig,
+      };
+
+      const symbols = mergedConfig.watchlist.slice(0, 10);
+      const analyses = await Promise.all(
+        symbols.map((sym) => {
+          const cooldownKey = `${mergedConfig.marketMode}:${sym}:${mergedConfig.timeframe}`;
+          return analyzeSymbolFull(
+            sym,
+            mergedConfig.marketMode,
+            mergedConfig.timeframe,
+            mergedConfig.minConfidence,
+            mergedConfig.cooldownMinutes,
+            mergedConfig.frvpPrecision ?? 'standard',
+            mergedConfig.antiManipulationEnabled !== false,
+            workingState.cooldownsByKey[cooldownKey],
+            mergedConfig.mtfStrictGate === true,
+            mergedConfig.slAtrMult,
+            mergedConfig.tp1AtrMult,
+            mergedConfig.tp2AtrMult,
+          );
+        }),
+      );
+
+      // Підтягуємо точні свічки для відкритих серверних позицій (у т.ч. на інших ТФ або парах)
+      const barsByPositionKey = new Map<string, PositionCatchupBars>();
+      const posPairs = new Map<
+        string,
+        { symbol: string; marketMode: MarketMode; timeframe: Timeframe }
+      >();
+      for (const pos of workingState.portfolio.positions) {
+        const tf: Timeframe =
+          pos.timeframe && VALID_TIMEFRAMES.has(pos.timeframe)
+            ? pos.timeframe
+            : mergedConfig.timeframe;
+        posPairs.set(`${pos.marketMode}:${pos.symbol}:${tf}`, {
+          symbol: pos.symbol,
+          marketMode: pos.marketMode,
+          timeframe: tf,
+        });
+      }
+      await Promise.all(
+        Array.from(posPairs.entries()).map(async ([k, item]) => {
+          const { candles } = await getMarketCandles(item.symbol, item.timeframe, item.marketMode, 120);
+          const atrSeries = calcATR(candles, 14);
+          const atr = atrSeries[candles.length - 1] ?? 0;
+          barsByPositionKey.set(k, {
+            atr: Number.isFinite(atr) ? atr : 0,
+            bars: candles.map((c) => ({
+              openTime: c.openTime,
+              closeTime: c.closeTime,
+              high: c.high,
+              low: c.low,
+              close: c.close,
+            })),
+          });
+        }),
+      );
+
+      const tickNow = Date.now();
+      const tickResult = runAutonomousBotTick({
+        state: workingState,
+        analyses,
+        barsByPositionKey,
+        now: tickNow,
+      });
+
+      const bodyToken = typeof body.telegramBotToken === 'string' ? body.telegramBotToken.trim() : '';
+      const bodyChat = typeof body.telegramChatId === 'string' ? body.telegramChatId.trim() : '';
+      const effToken =
+        bodyToken || workingState.telegramBotToken || (process.env.TELEGRAM_BOT_TOKEN ?? '').trim();
+      const effChat =
+        bodyChat || workingState.telegramChatId || (process.env.TELEGRAM_CHAT_ID ?? '').trim();
+      const shouldSendTg = Boolean(
+        effToken && effChat && (workingState.telegramEnabled || (bodyToken && bodyChat)),
+      );
+
+      let telegramSent = 0;
+      if (shouldSendTg && tickResult.telegramMessages.length > 0) {
+        for (const html of tickResult.telegramMessages.slice(0, 8)) {
+          const tgRes = await sendTelegramMessage(effToken, effChat, html);
+          if (tgRes.ok) telegramSent += 1;
+        }
+      }
+
+      if (tickResult.nextState.recentTickLogs.length > 0) {
+        tickResult.nextState.recentTickLogs[0] = {
+          ...tickResult.nextState.recentTickLogs[0],
+          telegramSent,
+        };
+      }
+
+      const mustPersist =
+        options.source !== 'ws_awake' ||
+        shouldPersistAwakeTickResult({
+          tickResult,
+          previousLastTickAt: savedState.lastTickAt,
+          previousOpenPositionsCount: savedState.portfolio.positions.length,
+          hasPendingTabAnalytics: pendingTabDeltas.size > 0,
+          now: tickNow,
+        });
+
+      if (mustPersist) {
+        const tabDeltas = snapshotPendingDeltas();
+        const nextAnalytics = mergeTabAnalytics(tickResult.nextState.analytics, tabDeltas, tickNow);
+        tickResult.nextState.analytics = nextAnalytics;
+
+        await writeAutonomousState(storageBackend, tickResult.nextState);
+        cachedAnalyticsBase = nextAnalytics;
+        cachedAutonomousEnabledHint = tickResult.nextState.enabled;
+        acknowledgePendingDeltas(tabDeltas);
+
+        if (options.source !== 'ws_awake') {
+          for (const sig of tickResult.triggeredSignals) {
+            broadcastWs({ type: 'signal:triggered', signal: compactAnalysis(sig) });
+          }
+        }
+        broadcastWs({
+          type: 'autonomous:tick',
+          timestamp: tickNow,
+          lastTickAt: tickResult.nextState.lastTickAt,
+          tickCount: tickResult.nextState.tickCount,
+          triggeredCount: tickResult.triggeredSignals.length,
+          openedCount: tickResult.openedPositions.length,
+          closedCount: tickResult.closedTrades.length,
+          telegramSent,
+        });
+      }
+
+      return {
+        skipped: false as const,
+        scanned: analyses.length,
+        triggeredSignals: tickResult.triggeredSignals,
+        openedPositions: tickResult.openedPositions,
+        closedTrades: tickResult.closedTrades,
+        telegramSent,
+        summaryUk: tickResult.summaryUk,
+        nextState: tickResult.nextState,
+      };
+    });
 
   const closeUpstreamWs = () => {
     if (binanceReconnectTimer) {
@@ -1076,8 +1278,10 @@ async function createServer() {
   }, 2000);
 
   // Активний фоновий сканер працює, лише коли підключений хоча б 1 WebSocket-клієнт
+  let scannerBusy = false;
   const scannerInterval = setInterval(async () => {
-    if (clientSessions.size === 0) return;
+    if (clientSessions.size === 0 || scannerBusy) return;
+    scannerBusy = true;
     try {
       const uniqueTasks = new Map<
         string,
@@ -1154,8 +1358,29 @@ async function createServer() {
           );
         }
       }
+
+      // Коли 24/7 сервер активний і відкрита вкладка — не чекаємо затримок зовнішнього cron,
+      // а виконуємо серверний авто-вхід і супровід позицій напряму
+      const hasConfirmedSignal = Array.from(resultsByKey.values()).some(
+        (s) => s.lifecycle === 'CONFIRMED_LONG' || s.lifecycle === 'CONFIRMED_SHORT',
+      );
+      const checkNow = Date.now();
+      if (
+        shouldRunAwakeAutonomousCheck({
+          hasConnectedClients: clientSessions.size > 0,
+          enabledHint: cachedAutonomousEnabledHint,
+          hasConfirmedSignal,
+          lastCheckAt: lastAwakeAutoCheckAt,
+          now: checkNow,
+        })
+      ) {
+        lastAwakeAutoCheckAt = checkNow;
+        await executeServerAutonomousCycle({ source: 'ws_awake', useStoredConfig: true });
+      }
     } catch {
       // тихо пропускаємо цикл при тимчасовій мережевій помилці
+    } finally {
+      scannerBusy = false;
     }
   }, 15_000);
 
@@ -1413,11 +1638,12 @@ async function createServer() {
       allowDevAutoUnlock,
     });
 
-  // 4. Автономний 24/7 стан (Cloud Storage / локальний JSON) + планувальник Cloud Scheduler
+  // 4. Автономний 24/7 стан (Cloud Storage / Upstash Redis / локальний JSON) + планувальник
   app.get('/api/bot/autonomous/status', async (req: Request, res: Response) => {
     const access = checkControlAccess(req, true);
     try {
       const state = await readAutonomousState(storageBackend);
+      cachedAutonomousEnabledHint = state.enabled;
       res.json(
         maskAutonomousStateForClient({
           state,
@@ -1454,63 +1680,74 @@ async function createServer() {
     }
 
     try {
-      const current = await readAutonomousState(storageBackend);
       const body = req.body && typeof req.body === 'object' ? req.body : {};
-
-      let nextToken = current.telegramBotToken;
-      let nextChatId = current.telegramChatId;
-      if (body.clearTelegram === true) {
-        nextToken = '';
-        nextChatId = '';
-      } else {
+      if (body.clearTelegram !== true) {
         if (typeof body.telegramBotToken === 'string' && body.telegramBotToken.trim()) {
-          const candToken = body.telegramBotToken.trim();
-          if (!TELEGRAM_TOKEN_RE.test(candToken)) {
+          if (!TELEGRAM_TOKEN_RE.test(body.telegramBotToken.trim())) {
             res.status(400).json({ ok: false, error: 'Некоректний формат токена Telegram-бота.' });
             return;
           }
-          nextToken = candToken;
         }
         if (typeof body.telegramChatId === 'string' && body.telegramChatId.trim()) {
-          const candChat = body.telegramChatId.trim();
-          if (!CHAT_ID_RE.test(candChat)) {
+          if (!CHAT_ID_RE.test(body.telegramChatId.trim())) {
             res.status(400).json({ ok: false, error: 'Некоректний формат Telegram Chat ID.' });
             return;
           }
-          nextChatId = candChat;
         }
       }
 
-      let nextPortfolio = current.portfolio;
-      if (body.resetPortfolio === true) {
-        nextPortfolio = sanitizePortfolioState(null);
-      } else if (body.syncPortfolioFromClient === true && body.portfolio) {
-        nextPortfolio = sanitizePortfolioState(body.portfolio);
-      }
+      const nextState = await withAutonomousLock(async () => {
+        const current = await readAutonomousState(storageBackend);
 
-      const tabDeltas = snapshotPendingDeltas();
-      const nextAnalytics = mergeTabAnalytics(current.analytics, tabDeltas, Date.now());
-      const nextState = {
-        ...current,
-        version: current.version + 1,
-        enabled: typeof body.enabled === 'boolean' ? body.enabled : current.enabled,
-        botConfig: body.botConfig ? sanitizeBotConfig(body.botConfig) : current.botConfig,
-        minAlertConfidence:
-          Number.isFinite(Number(body.minAlertConfidence))
-            ? Math.max(50, Math.min(95, Number(body.minAlertConfidence)))
-            : current.minAlertConfidence,
-        telegramEnabled:
-          typeof body.telegramEnabled === 'boolean' ? body.telegramEnabled : current.telegramEnabled,
-        telegramBotToken: nextToken,
-        telegramChatId: nextChatId,
-        portfolio: nextPortfolio,
-        analytics: nextAnalytics,
-        updatedAt: Date.now(),
-      };
+        let nextToken = current.telegramBotToken;
+        let nextChatId = current.telegramChatId;
+        if (body.clearTelegram === true) {
+          nextToken = '';
+          nextChatId = '';
+        } else {
+          if (typeof body.telegramBotToken === 'string' && body.telegramBotToken.trim()) {
+            nextToken = body.telegramBotToken.trim();
+          }
+          if (typeof body.telegramChatId === 'string' && body.telegramChatId.trim()) {
+            nextChatId = body.telegramChatId.trim();
+          }
+        }
 
-      await writeAutonomousState(storageBackend, nextState);
-      cachedAnalyticsBase = nextAnalytics;
-      acknowledgePendingDeltas(tabDeltas);
+        let nextPortfolio = current.portfolio;
+        if (body.resetPortfolio === true) {
+          nextPortfolio = sanitizePortfolioState(null);
+        } else if (body.syncPortfolioFromClient === true && body.portfolio) {
+          nextPortfolio = sanitizePortfolioState(body.portfolio);
+        }
+
+        const tabDeltas = snapshotPendingDeltas();
+        const nextAnalytics = mergeTabAnalytics(current.analytics, tabDeltas, Date.now());
+        const updated = {
+          ...current,
+          version: current.version + 1,
+          enabled: typeof body.enabled === 'boolean' ? body.enabled : current.enabled,
+          botConfig: body.botConfig ? sanitizeBotConfig(body.botConfig) : current.botConfig,
+          minAlertConfidence:
+            Number.isFinite(Number(body.minAlertConfidence))
+              ? Math.max(50, Math.min(95, Number(body.minAlertConfidence)))
+              : current.minAlertConfidence,
+          telegramEnabled:
+            typeof body.telegramEnabled === 'boolean' ? body.telegramEnabled : current.telegramEnabled,
+          telegramBotToken: nextToken,
+          telegramChatId: nextChatId,
+          portfolio: nextPortfolio,
+          analytics: nextAnalytics,
+          updatedAt: Date.now(),
+        };
+
+        await writeAutonomousState(storageBackend, updated);
+        cachedAnalyticsBase = nextAnalytics;
+        cachedAutonomousEnabledHint = updated.enabled;
+        lastAwakeAutoCheckAt = Date.now();
+        acknowledgePendingDeltas(tabDeltas);
+        return updated;
+      });
+
       res.json(
         maskAutonomousStateForClient({
           state: nextState,
@@ -1540,24 +1777,29 @@ async function createServer() {
     }
 
     try {
-      const current = await readAutonomousState(storageBackend);
-      const tabDeltas = snapshotPendingDeltas();
-      const nextAnalytics = mergeTabAnalytics(current.analytics, tabDeltas, Date.now());
-      const nextState = {
-        ...current,
-        version: current.version + 1,
-        portfolio: {
-          ...current.portfolio,
-          autoTradePausedUntil: null,
-          autoTradePauseReason: null,
-          killSwitchResetAt: Date.now(),
-        },
-        analytics: nextAnalytics,
-        updatedAt: Date.now(),
-      };
-      await writeAutonomousState(storageBackend, nextState);
-      cachedAnalyticsBase = nextAnalytics;
-      acknowledgePendingDeltas(tabDeltas);
+      const nextState = await withAutonomousLock(async () => {
+        const current = await readAutonomousState(storageBackend);
+        const tabDeltas = snapshotPendingDeltas();
+        const nextAnalytics = mergeTabAnalytics(current.analytics, tabDeltas, Date.now());
+        const updated = {
+          ...current,
+          version: current.version + 1,
+          portfolio: {
+            ...current.portfolio,
+            autoTradePausedUntil: null,
+            autoTradePauseReason: null,
+            killSwitchResetAt: Date.now(),
+          },
+          analytics: nextAnalytics,
+          updatedAt: Date.now(),
+        };
+        await writeAutonomousState(storageBackend, updated);
+        cachedAnalyticsBase = nextAnalytics;
+        cachedAutonomousEnabledHint = updated.enabled;
+        acknowledgePendingDeltas(tabDeltas);
+        return updated;
+      });
+
       res.json(
         maskAutonomousStateForClient({
           state: nextState,
@@ -1594,142 +1836,24 @@ async function createServer() {
     }
 
     try {
-      const savedState = await readAutonomousState(storageBackend);
-      const body = req.body && typeof req.body === 'object' ? req.body : {};
-      const useStoredConfig = body.useStoredConfig !== false;
-
-      const mergedConfig = useStoredConfig
-        ? savedState.botConfig
-        : sanitizeBotConfig({
-            ...savedState.botConfig,
-            ...(Array.isArray(body.symbols) ? { watchlist: body.symbols } : {}),
-            ...(body.marketMode ? { marketMode: body.marketMode } : {}),
-            ...(body.timeframe ? { timeframe: body.timeframe } : {}),
-            ...(body.minConfidence !== undefined ? { minConfidence: Number(body.minConfidence) } : {}),
-            ...(body.cooldownMinutes !== undefined
-              ? { cooldownMinutes: Number(body.cooldownMinutes) }
-              : {}),
-            ...(body.frvpPrecision ? { frvpPrecision: parseFrvpPrecision(body.frvpPrecision) } : {}),
-            ...(body.antiManipulationEnabled !== undefined
-              ? { antiManipulationEnabled: body.antiManipulationEnabled !== false }
-              : {}),
-            ...(body.mtfStrictGate !== undefined ? { mtfStrictGate: body.mtfStrictGate === true } : {}),
-          });
-
-      const workingState = {
-        ...savedState,
-        botConfig: mergedConfig,
-      };
-
-      const symbols = mergedConfig.watchlist.slice(0, 10);
-      const analyses = await Promise.all(
-        symbols.map((sym) => {
-          const cooldownKey = `${mergedConfig.marketMode}:${sym}:${mergedConfig.timeframe}`;
-          return analyzeSymbolFull(
-            sym,
-            mergedConfig.marketMode,
-            mergedConfig.timeframe,
-            mergedConfig.minConfidence,
-            mergedConfig.cooldownMinutes,
-            mergedConfig.frvpPrecision ?? 'standard',
-            mergedConfig.antiManipulationEnabled !== false,
-            workingState.cooldownsByKey[cooldownKey],
-            mergedConfig.mtfStrictGate === true,
-            mergedConfig.slAtrMult,
-            mergedConfig.tp1AtrMult,
-            mergedConfig.tp2AtrMult,
-          );
-        }),
-      );
-
-      // Підтягуємо точні свічки для відкритих серверних позицій (у т.ч. на інших ТФ або парах)
-      const barsByPositionKey = new Map<string, PositionCatchupBars>();
-      const posPairs = new Map<
-        string,
-        { symbol: string; marketMode: MarketMode; timeframe: Timeframe }
-      >();
-      for (const pos of workingState.portfolio.positions) {
-        const tf: Timeframe =
-          pos.timeframe && VALID_TIMEFRAMES.has(pos.timeframe)
-            ? pos.timeframe
-            : mergedConfig.timeframe;
-        posPairs.set(`${pos.marketMode}:${pos.symbol}:${tf}`, {
-          symbol: pos.symbol,
-          marketMode: pos.marketMode,
-          timeframe: tf,
-        });
-      }
-      await Promise.all(
-        Array.from(posPairs.entries()).map(async ([k, item]) => {
-          const { candles } = await getMarketCandles(item.symbol, item.timeframe, item.marketMode, 120);
-          const atrSeries = calcATR(candles, 14);
-          const atr = atrSeries[candles.length - 1] ?? 0;
-          barsByPositionKey.set(k, {
-            atr: Number.isFinite(atr) ? atr : 0,
-            bars: candles.map((c) => ({
-              openTime: c.openTime,
-              closeTime: c.closeTime,
-              high: c.high,
-              low: c.low,
-              close: c.close,
-            })),
-          });
-        }),
-      );
-
-      const tickResult = runAutonomousBotTick({
-        state: workingState,
-        analyses,
-        barsByPositionKey,
-        now: Date.now(),
+      const body = req.body && typeof req.body === 'object' ? (req.body as Record<string, unknown>) : {};
+      const cycleRes = await executeServerAutonomousCycle({
+        source: allowDevAutoUnlock ? 'http_manual' : 'http_cron',
+        useStoredConfig: body.useStoredConfig !== false,
+        body,
       });
-
-      const bodyToken = typeof body.telegramBotToken === 'string' ? body.telegramBotToken.trim() : '';
-      const bodyChat = typeof body.telegramChatId === 'string' ? body.telegramChatId.trim() : '';
-      const effToken =
-        bodyToken || workingState.telegramBotToken || (process.env.TELEGRAM_BOT_TOKEN ?? '').trim();
-      const effChat =
-        bodyChat || workingState.telegramChatId || (process.env.TELEGRAM_CHAT_ID ?? '').trim();
-      const shouldSendTg = Boolean(effToken && effChat && (workingState.telegramEnabled || (bodyToken && bodyChat)));
-
-      let telegramSent = 0;
-      if (shouldSendTg && tickResult.telegramMessages.length > 0) {
-        for (const html of tickResult.telegramMessages.slice(0, 8)) {
-          const tgRes = await sendTelegramMessage(effToken, effChat, html);
-          if (tgRes.ok) telegramSent += 1;
-        }
-      }
-
-      if (tickResult.nextState.recentTickLogs.length > 0) {
-        tickResult.nextState.recentTickLogs[0] = {
-          ...tickResult.nextState.recentTickLogs[0],
-          telegramSent,
-        };
-      }
-
-      const tabDeltas = snapshotPendingDeltas();
-      const nextAnalytics = mergeTabAnalytics(tickResult.nextState.analytics, tabDeltas, Date.now());
-      tickResult.nextState.analytics = nextAnalytics;
-
-      await writeAutonomousState(storageBackend, tickResult.nextState);
-      cachedAnalyticsBase = nextAnalytics;
-      acknowledgePendingDeltas(tabDeltas);
-
-      for (const sig of tickResult.triggeredSignals) {
-        broadcastWs({ type: 'signal:triggered', signal: compactAnalysis(sig) });
-      }
 
       res.json({
         ok: true,
-        scanned: analyses.length,
-        triggeredCount: tickResult.triggeredSignals.length,
-        openedCount: tickResult.openedPositions.length,
-        closedCount: tickResult.closedTrades.length,
-        telegramSent,
-        summaryUk: tickResult.summaryUk,
-        triggered: tickResult.triggeredSignals.map(compactAnalysis),
+        scanned: cycleRes.scanned,
+        triggeredCount: cycleRes.triggeredSignals.length,
+        openedCount: cycleRes.openedPositions.length,
+        closedCount: cycleRes.closedTrades.length,
+        telegramSent: cycleRes.telegramSent,
+        summaryUk: cycleRes.summaryUk,
+        triggered: cycleRes.triggeredSignals.map(compactAnalysis),
         status: maskAutonomousStateForClient({
-          state: tickResult.nextState,
+          state: cycleRes.nextState,
           storageDriver: storageBackend.driver,
           bucketName: storageBackend.bucketName,
           objectName: storageBackend.objectName,

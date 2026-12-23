@@ -214,8 +214,26 @@ function QuantPulseApp() {
   const [serverAutonomous, setServerAutonomous] = useState<{
     checked: boolean;
     enabled: boolean;
+    authorized: boolean;
+    requiresSecret: boolean;
+    telegramActive: boolean;
+    minAlertConfidence: number;
     lastTickAt: number | null;
-  }>({ checked: false, enabled: false, lastTickAt: null });
+    serverTimeframe: BotConfig['timeframe'] | null;
+    serverMarketMode: BotConfig['marketMode'] | null;
+    serverWatchlist: string[];
+  }>({
+    checked: false,
+    enabled: false,
+    authorized: false,
+    requiresSecret: false,
+    telegramActive: false,
+    minAlertConfidence: 68,
+    lastTickAt: null,
+    serverTimeframe: null,
+    serverMarketMode: null,
+    serverWatchlist: [],
+  });
   const [lastScanWasResumeGap, setLastScanWasResumeGap] = useState(false);
   const [freshnessBySymbol, setFreshnessBySymbol] = useState<Record<string, SetupFreshnessInfo>>({});
   const [liveStreamActive, setLiveStreamActive] = useState(false);
@@ -306,55 +324,86 @@ function QuantPulseApp() {
       .catch(() => undefined);
   }, []);
 
-  const syncAutonomousStatus = useCallback(async (syncNewerPortfolio = false) => {
-    const secret = notificationsRef.current.cronWebhookSecret.trim();
-    const headers: Record<string, string> = secret ? { 'x-cron-secret': secret } : {};
-    try {
-      const resp = await fetch('/api/bot/autonomous/status', { headers });
-      if (!resp.ok) {
-        setServerAutonomous((prev) => ({ ...prev, checked: true }));
-        return;
-      }
-      const data = (await resp.json()) as AutonomousStatusResponse;
-      if (!data?.ok) {
-        setServerAutonomous((prev) => ({ ...prev, checked: true }));
-        return;
-      }
-      const nextInfo = {
-        checked: true,
-        enabled: Boolean(data.enabled),
-        lastTickAt: data.lastTickAt ?? null,
-      };
-      serverAutonomousRef.current = nextInfo;
-      setServerAutonomous(nextInfo);
-
-      // Якщо 24/7 сервер активний і має свіжіший портфель, автоматично синхронізуємо локальний вигляд
-      if (
-        syncNewerPortfolio &&
-        data.authorized &&
-        data.enabled &&
-        data.portfolio &&
-        ((data.lastTickAt ?? 0) > (initialLastActiveRef.current ?? 0) ||
-          data.portfolio.positions.length > 0 ||
-          data.portfolio.closedTrades.length > portfolioRef.current.closedTrades.length)
-      ) {
-        setPortfolio({ ...DEFAULT_PORTFOLIO, ...data.portfolio });
-      }
-    } catch {
-      setServerAutonomous((prev) => ({ ...prev, checked: true }));
-    }
-  }, []);
-
-  const handleAutonomousStatusUpdated = useCallback((status: AutonomousStatusResponse) => {
-    const nextEnabled = Boolean(status.enabled);
-    const nextTick = status.lastTickAt ?? null;
+  const applyAutonomousStatusMeta = useCallback((data: AutonomousStatusResponse) => {
+    const nextInfo = {
+      checked: true,
+      enabled: Boolean(data.enabled),
+      authorized: Boolean(data.authorized),
+      requiresSecret: Boolean(data.requiresSecret),
+      telegramActive: Boolean(
+        data.enabled && data.telegramEnabled && data.hasTelegramToken && data.hasTelegramChatId,
+      ),
+      minAlertConfidence: data.minAlertConfidence ?? 68,
+      lastTickAt: data.lastTickAt ?? null,
+      serverTimeframe: data.botConfig?.timeframe ?? null,
+      serverMarketMode: data.botConfig?.marketMode ?? null,
+      serverWatchlist: data.botConfig?.watchlist ?? [],
+    };
+    serverAutonomousRef.current = nextInfo;
     setServerAutonomous((prev) => {
-      if (prev.checked && prev.enabled === nextEnabled && prev.lastTickAt === nextTick) {
+      if (
+        prev.checked === nextInfo.checked &&
+        prev.enabled === nextInfo.enabled &&
+        prev.authorized === nextInfo.authorized &&
+        prev.requiresSecret === nextInfo.requiresSecret &&
+        prev.telegramActive === nextInfo.telegramActive &&
+        prev.minAlertConfidence === nextInfo.minAlertConfidence &&
+        prev.lastTickAt === nextInfo.lastTickAt &&
+        prev.serverTimeframe === nextInfo.serverTimeframe &&
+        prev.serverMarketMode === nextInfo.serverMarketMode
+      ) {
         return prev;
       }
-      return { checked: true, enabled: nextEnabled, lastTickAt: nextTick };
+      return nextInfo;
     });
   }, []);
+
+  const syncAutonomousStatus = useCallback(
+    async (syncNewerPortfolio = false, forcePortfolioSync = false) => {
+      const secret = notificationsRef.current.cronWebhookSecret.trim();
+      const headers: Record<string, string> = secret ? { 'x-cron-secret': secret } : {};
+      try {
+        const resp = await fetch('/api/bot/autonomous/status', { headers });
+        if (!resp.ok) {
+          setServerAutonomous((prev) => ({ ...prev, checked: true }));
+          return;
+        }
+        const data = (await resp.json()) as AutonomousStatusResponse;
+        if (!data?.ok) {
+          setServerAutonomous((prev) => ({ ...prev, checked: true }));
+          return;
+        }
+        applyAutonomousStatusMeta(data);
+
+        // Якщо 24/7 сервер активний і має свіжіший портфель, автоматично синхронізуємо локальний вигляд
+        if (
+          syncNewerPortfolio &&
+          data.authorized &&
+          data.enabled &&
+          data.portfolio &&
+          (forcePortfolioSync ||
+            (data.lastTickAt ?? 0) > (initialLastActiveRef.current ?? 0) ||
+            data.portfolio.positions.length > 0 ||
+            data.portfolio.closedTrades.length > portfolioRef.current.closedTrades.length)
+        ) {
+          setPortfolio({ ...DEFAULT_PORTFOLIO, ...data.portfolio });
+        }
+      } catch {
+        setServerAutonomous((prev) => ({ ...prev, checked: true }));
+      }
+    },
+    [applyAutonomousStatusMeta],
+  );
+
+  const handleAutonomousStatusUpdated = useCallback(
+    (status: AutonomousStatusResponse) => {
+      applyAutonomousStatusMeta(status);
+      if (status.authorized && status.enabled && status.portfolio) {
+        setPortfolio({ ...DEFAULT_PORTFOLIO, ...status.portfolio });
+      }
+    },
+    [applyAutonomousStatusMeta],
+  );
 
   // Первинна синхронізація із 24/7 сервером та контроль пробудження вкладки
   useEffect(() => {
@@ -467,8 +516,25 @@ function QuantPulseApp() {
         sendBrowserNotification(msgTitle, msgBody);
       }
 
+      const srvInfo = serverAutonomousRef.current;
+      const serverMatchesSignal =
+        !srvInfo.authorized ||
+        (srvInfo.serverTimeframe === sig.timeframe &&
+          srvInfo.serverMarketMode === sig.marketMode &&
+          srvInfo.serverWatchlist.includes(sig.symbol));
+      const handledByAwakeServerTelegram =
+        !manual &&
+        srvInfo.enabled &&
+        srvInfo.telegramActive &&
+        wsRef.current?.readyState === WebSocket.OPEN &&
+        sig.confidenceScore >= srvInfo.minAlertConfidence &&
+        serverMatchesSignal;
+
       let tgStatus: 'sent' | 'skipped' | 'error' = 'skipped';
-      if (
+      if (handledByAwakeServerTelegram) {
+        // 24/7 сервер із відкритим WS щойно або за секунди відправить повний 24/7-звіт (без дубля)
+        tgStatus = 'sent';
+      } else if (
         (notifCfg.telegramEnabled || manual) &&
         notifCfg.telegramBotToken.trim() &&
         notifCfg.telegramChatId.trim()
@@ -989,6 +1055,8 @@ function QuantPulseApp() {
             type?: string;
             signals?: SignalAnalysis[];
             signal?: SignalAnalysis;
+            openedCount?: number;
+            closedCount?: number;
             ticks?: Array<{
               symbol: string;
               marketMode: 'spot' | 'futures';
@@ -1158,6 +1226,14 @@ function QuantPulseApp() {
             dispatchSignalAlert(msg.signal, false, signalsRef.current, {
               resumeAfterGap: resumeGapActiveRef.current,
             });
+          } else if (msg.type === 'autonomous:tick') {
+            void syncAutonomousStatus(true, true);
+            if ((msg.openedCount ?? 0) > 0 || (msg.closedCount ?? 0) > 0) {
+              const parts: string[] = [];
+              if ((msg.openedCount ?? 0) > 0) parts.push(`відкрито: ${msg.openedCount}`);
+              if ((msg.closedCount ?? 0) > 0) parts.push(`закрито: ${msg.closedCount}`);
+              showToast('24/7 Бот оновив позиції', `Сервер виконав операції (${parts.join(', ')}).`);
+            }
           }
         } catch {
           // ігноруємо пошкоджені повідомлення
@@ -1178,7 +1254,7 @@ function QuantPulseApp() {
       if (reconnectTimer) clearTimeout(reconnectTimer);
       wsRef.current?.close();
     };
-  }, [dispatchSignalAlert, evaluatePortfolioWithSignals, showToast]);
+  }, [dispatchSignalAlert, evaluatePortfolioWithSignals, showToast, syncAutonomousStatus]);
 
   useEffect(() => {
     if (wsRef.current?.readyState === WebSocket.OPEN) {
@@ -1461,6 +1537,7 @@ function QuantPulseApp() {
             signals={signals}
             livePrices={livePrices}
             server247Enabled={serverAutonomous.enabled}
+            server247Locked={serverAutonomous.enabled && serverAutonomous.requiresSecret && !serverAutonomous.authorized}
             onUpdateConfig={setBotConfig}
             onClosePosition={handleClosePosition}
             onUpdateTradeNote={handleUpdateTradeNote}

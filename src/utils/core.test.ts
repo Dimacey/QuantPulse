@@ -12,6 +12,8 @@ import {
   normalizeAutonomousState,
   runAutonomousBotTick,
   sanitizeTabViews,
+  shouldPersistAwakeTickResult,
+  shouldRunAwakeAutonomousCheck,
 } from './autonomousEngine';
 import {
   readAutonomousState,
@@ -2088,3 +2090,111 @@ test('Upstash Redis REST драйвер (resolveStorageBackend + read/write) п�
     await new Promise<void>((resolve) => mockServer.close(() => resolve()));
   }
 });
+
+test('shouldRunAwakeAutonomousCheck та shouldPersistAwakeTickResult миттєво тригерять авто-вхід на сигналі й бережуть квоту сховища', () => {
+  const baseNow = 1_760_000_000_000;
+
+  // 1. Без підключених клієнтів пробуджений цикл не запускається
+  assert.equal(
+    shouldRunAwakeAutonomousCheck({
+      hasConnectedClients: false,
+      enabledHint: true,
+      hasConfirmedSignal: true,
+      lastCheckAt: 0,
+      now: baseNow,
+    }),
+    false,
+  );
+
+  // 2. Коли 24/7 вимкнений на сервері — опитуємо не частіше разу на 5 хв
+  assert.equal(
+    shouldRunAwakeAutonomousCheck({
+      hasConnectedClients: true,
+      enabledHint: false,
+      hasConfirmedSignal: true,
+      lastCheckAt: baseNow - 60_000,
+      now: baseNow,
+    }),
+    false,
+  );
+  assert.equal(
+    shouldRunAwakeAutonomousCheck({
+      hasConnectedClients: true,
+      enabledHint: false,
+      hasConfirmedSignal: false,
+      lastCheckAt: baseNow - 5 * 60_000,
+      now: baseNow,
+    }),
+    true,
+  );
+
+  // 3. Підтверджений сигнал миттєво запускає серверний авто-вхід через >= 12 с після попередньої перевірки
+  assert.equal(
+    shouldRunAwakeAutonomousCheck({
+      hasConnectedClients: true,
+      enabledHint: true,
+      hasConfirmedSignal: true,
+      lastCheckAt: baseNow - 15_000,
+      now: baseNow,
+    }),
+    true,
+  );
+
+  // 4. У тихому стані (без сигналів) контроль позицій запускається кожні 60 с
+  assert.equal(
+    shouldRunAwakeAutonomousCheck({
+      hasConnectedClients: true,
+      enabledHint: true,
+      hasConfirmedSignal: false,
+      lastCheckAt: baseNow - 30_000,
+      now: baseNow,
+    }),
+    false,
+  );
+  assert.equal(
+    shouldRunAwakeAutonomousCheck({
+      hasConnectedClients: true,
+      enabledHint: true,
+      hasConfirmedSignal: false,
+      lastCheckAt: baseNow - 60_000,
+      now: baseNow,
+    }),
+    true,
+  );
+
+  // 5. Порожній тик без подій не витрачає запис у Redis між 5-хв heartbeat, а сигнал чи угода зберігаються негайно
+  const state = createInitialAutonomousState(baseNow - 10 * 60_000);
+  state.enabled = true;
+  const emptyTick = runAutonomousBotTick({ state, analyses: [], now: baseNow });
+  assert.equal(
+    shouldPersistAwakeTickResult({
+      tickResult: emptyTick,
+      previousLastTickAt: baseNow - 60_000,
+      previousOpenPositionsCount: 0,
+      hasPendingTabAnalytics: false,
+      now: baseNow,
+    }),
+    false,
+  );
+  assert.equal(
+    shouldPersistAwakeTickResult({
+      tickResult: emptyTick,
+      previousLastTickAt: baseNow - 5 * 60_000,
+      previousOpenPositionsCount: 0,
+      hasPendingTabAnalytics: false,
+      now: baseNow,
+    }),
+    true,
+  );
+  assert.equal(
+    shouldPersistAwakeTickResult({
+      tickResult: { ...emptyTick, notes: ['Відкрито 24/7 LONG BTCUSDT'] },
+      previousLastTickAt: baseNow - 15_000,
+      previousOpenPositionsCount: 0,
+      hasPendingTabAnalytics: false,
+      now: baseNow,
+    }),
+    true,
+  );
+});
+

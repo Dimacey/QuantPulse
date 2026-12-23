@@ -17,6 +17,7 @@ interface SimulatorViewProps {
   signals: SignalAnalysis[];
   livePrices?: Record<string, number>;
   server247Enabled?: boolean;
+  server247Locked?: boolean;
   onUpdateConfig: (next: BotConfig) => void;
   onClosePosition: (positionId: string, markPrice: number) => void;
   onUpdateTradeNote: (tradeId: string, note: string) => void;
@@ -47,6 +48,7 @@ export function SimulatorView({
   signals,
   livePrices,
   server247Enabled = false,
+  server247Locked = false,
   onUpdateConfig,
   onClosePosition,
   onUpdateTradeNote,
@@ -249,7 +251,9 @@ export function SimulatorView({
             </label>
             {server247Enabled && (
               <div className="rounded bg-emerald-500/10 border border-emerald-500/25 px-2 py-1 text-[11px] text-emerald-700 dark:text-emerald-300">
-                24/7 сервер активний: нові автовходи виконує сервер без дублів у браузері.
+                {server247Locked
+                  ? '24/7 сервер активний (автовходи виконує сервер). Введіть CRON_SECRET у «Сповіщеннях», щоб бачити серверні позиції тут.'
+                  : '24/7 сервер активний: нові автовходи виконує сервер без дублів у браузері.'}
               </div>
             )}
             <label className="flex items-center justify-between gap-2 cursor-pointer">

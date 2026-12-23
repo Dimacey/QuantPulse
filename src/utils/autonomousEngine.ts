@@ -599,3 +599,57 @@ export function maskAutonomousStateForClient(params: {
     updatedAt: state.updatedAt,
   };
 }
+
+export function shouldRunAwakeAutonomousCheck(params: {
+  hasConnectedClients: boolean;
+  enabledHint: boolean | null;
+  hasConfirmedSignal: boolean;
+  lastCheckAt: number;
+  now?: number;
+}): boolean {
+  if (!params.hasConnectedClients) return false;
+  const now = params.now ?? Date.now();
+  const elapsed = Math.max(0, now - params.lastCheckAt);
+
+  // Коли 24/7 режим явно вимкнений на сервері — опитуємо сховище не частіше разу на 5 хв
+  if (params.enabledHint === false) {
+    return elapsed >= 5 * 60_000;
+  }
+
+  // Як тільки сканер зафіксував підтверджений сигнал — запускаємо 24/7 вхід негайно (мінімальний бар'єр 12 с)
+  if (params.hasConfirmedSignal) {
+    return elapsed >= 12_000;
+  }
+
+  // Поки вкладка відкрита — підтримуємо автономний контроль позицій щохвилини навіть при затримці зовнішнього cron
+  return elapsed >= 60_000;
+}
+
+export function shouldPersistAwakeTickResult(params: {
+  tickResult: AutonomousTickResult;
+  previousLastTickAt: number | null;
+  previousOpenPositionsCount?: number;
+  hasPendingTabAnalytics?: boolean;
+  now?: number;
+}): boolean {
+  const { tickResult, previousLastTickAt, previousOpenPositionsCount = 0, hasPendingTabAnalytics = false } =
+    params;
+  const now = params.now ?? Date.now();
+
+  if (
+    tickResult.triggeredSignals.length > 0 ||
+    tickResult.openedPositions.length > 0 ||
+    tickResult.closedTrades.length > 0 ||
+    tickResult.notes.length > 0 ||
+    hasPendingTabAnalytics
+  ) {
+    return true;
+  }
+
+  if (previousOpenPositionsCount > 0 && (previousLastTickAt === null || now - previousLastTickAt >= 60_000)) {
+    return true;
+  }
+
+  return previousLastTickAt === null || now - previousLastTickAt >= 5 * 60_000;
+}
+
