@@ -792,9 +792,11 @@ export function NotificationsView({
                       Telegram:{' '}
                       {a.telegramStatus === 'sent'
                         ? 'надіслано'
-                        : a.telegramStatus === 'error'
-                          ? 'помилка'
-                          : 'вимкнено'}
+                        : a.telegramStatus === 'pending'
+                          ? 'передано на 24/7 сервер'
+                          : a.telegramStatus === 'error'
+                            ? 'помилка'
+                            : 'вимкнено'}
                     </div>
                   </div>
                 </div>

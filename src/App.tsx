@@ -550,10 +550,10 @@ function QuantPulseApp() {
         sig.confidenceScore >= srvInfo.minAlertConfidence &&
         serverMatchesSignal;
 
-      let tgStatus: 'sent' | 'skipped' | 'error' = 'skipped';
+      let tgStatus: AlertLogItem['telegramStatus'] = 'skipped';
       if (handledByAwakeServerTelegram) {
-        // 24/7 сервер із відкритим WS щойно або за секунди відправить повний 24/7-звіт (без дубля)
-        tgStatus = 'sent';
+        // 24/7 сервер із відкритим WS обробить сигнал самостійно (статус оновиться після тику сервера)
+        tgStatus = 'pending';
       } else if (
         (notifCfg.telegramEnabled || manual) &&
         notifCfg.telegramBotToken.trim() &&

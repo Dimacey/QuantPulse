@@ -393,7 +393,7 @@ export interface AlertLogItem {
   marginUsdt?: number;
   leverage?: number;
   channels: ('app' | 'telegram' | 'cron')[];
-  telegramStatus: 'sent' | 'skipped' | 'error';
+  telegramStatus: 'sent' | 'pending' | 'skipped' | 'error';
   message: string;
 }
 

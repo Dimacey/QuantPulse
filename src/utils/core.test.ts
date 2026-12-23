@@ -2308,8 +2308,8 @@ test('runAutonomousBotTick, maskAutonomousStateForClient та mergeAlertLogs с�
     stopLoss: 49_250,
     takeProfit1: 50_900,
     takeProfit2: 51_600,
-    channels: ['app', 'telegram'] as ('app' | 'telegram' | 'cron')[],
-    telegramStatus: 'sent' as const,
+    channels: ['app'] as ('app' | 'telegram' | 'cron')[],
+    telegramStatus: 'pending' as const,
     message: 'Локальний сигнал',
   };
   const olderLocal = {
@@ -2322,6 +2322,7 @@ test('runAutonomousBotTick, maskAutonomousStateForClient та mergeAlertLogs с�
   assert.equal(merged.length, 4); // 2 виходи + 1 24/7 авто-вхід (замінив localDuplicate) + 1 старий ETH
   assert.equal(merged.some((x) => x.id === 'al_BTCUSDT_local'), false);
   assert.equal(merged.some((x) => x.id === 'al_ETH_old'), true);
+  assert.equal(merged.find((x) => x.eventKind === 'auto_entry')?.telegramStatus, 'sent');
 });
 
 
