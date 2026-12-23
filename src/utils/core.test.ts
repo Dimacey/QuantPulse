@@ -1256,6 +1256,10 @@ test('parseBinanceStreamTick і applyLiveTickToCandles розбирають @boo
   assert.equal(bars[bars.length - 1].close, prevClose);
   assert.equal(patched[patched.length - 1].close, pumped);
   assert.ok(patched[patched.length - 1].high >= pumped);
+
+  const offlineUntouched = applyLiveTickToCandles(bars, pumped * 1.8, pumped * 1.8, pumped * 1.8, 'offline_sim');
+  assert.equal(offlineUntouched, bars);
+  assert.equal(offlineUntouched[offlineUntouched.length - 1].close, prevClose);
 });
 
 test('layoutAxisBadges розводить сусідні плашки без накладання та зберігає точний lineY', () => {

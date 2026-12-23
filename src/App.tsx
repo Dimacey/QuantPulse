@@ -1091,11 +1091,18 @@ function QuantPulseApp() {
             setLiveStreamActive(true);
             const tickMap = new Map(msg.ticks.map((t) => [`${t.marketMode}:${t.symbol}`, t]));
 
+            const offlineKeys = new Set(
+              signalsRef.current
+                .filter((s) => s.dataSource === 'offline_sim')
+                .map((s) => `${s.marketMode}:${s.symbol}`),
+            );
+
             setLivePrices((prev) => {
               let changed = false;
               const next = { ...prev };
               for (const tk of msg.ticks ?? []) {
                 const k = `${tk.marketMode}:${tk.symbol}`;
+                if (offlineKeys.has(k)) continue;
                 if (next[k] !== tk.price) {
                   next[k] = tk.price;
                   changed = true;
@@ -1108,6 +1115,7 @@ function QuantPulseApp() {
               if (prev.length === 0) return prev;
               let anyUpdated = false;
               const next = prev.map((s) => {
+                if (s.dataSource === 'offline_sim') return s;
                 const tk = tickMap.get(`${s.marketMode}:${s.symbol}`);
                 if (!tk || tk.price === s.price) return s;
                 anyUpdated = true;
@@ -1117,7 +1125,7 @@ function QuantPulseApp() {
             });
 
             setTerminalAnalysis((prev) => {
-              if (!prev) return prev;
+              if (!prev || prev.dataSource === 'offline_sim') return prev;
               const tk = tickMap.get(`${prev.marketMode}:${prev.symbol}`);
               if (!tk || tk.price === prev.price) return prev;
               const nextCandles = prev.candles?.length
@@ -1149,7 +1157,8 @@ function QuantPulseApp() {
               const newClosed = [];
 
               for (const pos of prev.positions) {
-                const tk = tickMap.get(`${pos.marketMode}:${pos.symbol}`);
+                const posKey = `${pos.marketMode}:${pos.symbol}`;
+                const tk = offlineKeys.has(posKey) ? undefined : tickMap.get(posKey);
                 if (!tk) {
                   nextPositions.push(pos);
                   continue;
@@ -1209,7 +1218,7 @@ function QuantPulseApp() {
             }
             const tickFresh = Date.now() - lastLiveTickAtRef.current < 3_000;
             const cleanBatch = Array.from(dedupMap.values()).map((s) => {
-              if (!tickFresh) return s;
+              if (!tickFresh || s.dataSource === 'offline_sim') return s;
               const lp = livePricesRef.current[`${s.marketMode}:${s.symbol}`];
               return lp && lp > 0 ? { ...s, price: lp } : s;
             });

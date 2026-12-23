@@ -1,4 +1,4 @@
-import type { Candle, MarketMode } from './types';
+import type { Candle, DataSourceType, MarketMode } from './types';
 
 export interface ParsedLiveTick {
   symbol: string;
@@ -97,8 +97,14 @@ export function applyLiveTickToCandles(
   tickPrice: number,
   tickHigh = tickPrice,
   tickLow = tickPrice,
+  dataSource?: DataSourceType,
 ): Candle[] {
-  if (candles.length === 0 || !Number.isFinite(tickPrice) || tickPrice <= 0) {
+  if (
+    dataSource === 'offline_sim' ||
+    candles.length === 0 ||
+    !Number.isFinite(tickPrice) ||
+    tickPrice <= 0
+  ) {
     return candles;
   }
   const lastIdx = candles.length - 1;

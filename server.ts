@@ -445,9 +445,10 @@ async function analyzeSymbolFull(
     }
   }
 
-  const candles = freshTick
-    ? applyLiveTickToCandles(rawCandles, freshTick.price, freshTick.high, freshTick.low)
-    : rawCandles;
+  const candles =
+    source !== 'offline_sim' && freshTick
+      ? applyLiveTickToCandles(rawCandles, freshTick.price, freshTick.high, freshTick.low, source)
+      : rawCandles;
   const lastPrice = candles[candles.length - 1]?.close ?? 0;
   const { orderBook, fundingRatePct } = await getOrderBookAndFunding(
     symbol,
