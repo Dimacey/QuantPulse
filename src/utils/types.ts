@@ -371,9 +371,12 @@ export interface NotificationConfig {
   cronWebhookSecret: string;
 }
 
+export type AlertEventKind = 'signal' | 'auto_entry' | 'trade_close';
+
 export interface AlertLogItem {
   id: string;
   timestamp: number;
+  eventKind?: AlertEventKind;
   symbol: string;
   marketMode: MarketMode;
   timeframe: Timeframe;
@@ -383,6 +386,12 @@ export interface AlertLogItem {
   stopLoss: number;
   takeProfit1: number;
   takeProfit2: number;
+  exitPrice?: number;
+  exitReason?: ExitReason;
+  netPnlUsdt?: number;
+  pnlPct?: number;
+  marginUsdt?: number;
+  leverage?: number;
   channels: ('app' | 'telegram' | 'cron')[];
   telegramStatus: 'sent' | 'skipped' | 'error';
   message: string;
@@ -424,6 +433,7 @@ export interface AutonomousBotState {
   tickCount: number;
   lastTickSummaryUk: string | null;
   recentTickLogs: AutonomousTickLog[];
+  recentAlertEvents?: AlertLogItem[];
   analytics?: TabAnalyticsState;
   updatedAt: number;
 }
@@ -454,6 +464,8 @@ export interface AutonomousStatusResponse {
   tickCount: number;
   lastTickSummaryUk: string | null;
   recentTickLogs: AutonomousTickLog[];
+  recentAlertEvents?: AlertLogItem[];
   updatedAt: number;
 }
+
 

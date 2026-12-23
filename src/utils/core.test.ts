@@ -8,6 +8,7 @@ import { isValidAsciiApiKey, resolveAiAccessPolicy } from './aiAccessPolicy';
 import {
   createInitialAutonomousState,
   maskAutonomousStateForClient,
+  mergeAlertLogs,
   mergeTabAnalytics,
   normalizeAutonomousState,
   runAutonomousBotTick,
@@ -2197,4 +2198,130 @@ test('shouldRunAwakeAutonomousCheck та shouldPersistAwakeTickResult миттє
     true,
   );
 });
+
+test('runAutonomousBotTick, maskAutonomousStateForClient та mergeAlertLogs синхронізують хмарні 24/7 входи й виходи без дублів', () => {
+  const baseTime = 1_760_000_000_000;
+  const candles = generateSyntheticCandles('BTCUSDT', '1h', 120, baseTime - 120 * 3_600_000);
+  const rawSig = analyzeConfluence({
+    symbol: 'BTCUSDT',
+    marketMode: 'futures',
+    timeframe: '1h',
+    candles,
+    dataSource: 'offline_sim',
+    useClosedCandle: true,
+  });
+
+  const confirmedSig: SignalAnalysis = {
+    ...rawSig,
+    symbol: 'BTCUSDT',
+    marketMode: 'futures',
+    timeframe: '1h',
+    direction: 'LONG',
+    lifecycle: 'CONFIRMED_LONG',
+    confidenceScore: 76,
+    atr: 500,
+    price: 50_000,
+    entryPrice: 50_000,
+    stopLoss: 49_250,
+    takeProfit1: 50_900,
+    takeProfit2: 51_600,
+    riskRewardRatio: 2.13,
+    signalAgeBars: 1,
+    candles: undefined,
+    recentBars: [
+      { openTime: baseTime - 3_600_000, closeTime: baseTime - 1, high: 50_050, low: 49_850, close: 50_000 },
+      { openTime: baseTime, closeTime: baseTime + 3_599_999, high: 50_050, low: 49_950, close: 50_000 },
+    ],
+  };
+
+  const state0 = createInitialAutonomousState(baseTime - 60_000);
+  state0.enabled = true;
+  state0.telegramEnabled = true;
+  state0.telegramBotToken = '123:SECRET';
+  state0.telegramChatId = '999';
+  state0.botConfig = { ...state0.botConfig, watchlist: ['BTCUSDT'], timeframe: '1h', autoPaperTrade: true };
+
+  // 1. Сервер відкриває позицію
+  const tickOpen = runAutonomousBotTick({
+    state: state0,
+    analyses: [confirmedSig],
+    now: baseTime + 60_000,
+  });
+  assert.equal(tickOpen.openedPositions.length, 1);
+  assert.equal(tickOpen.newAlertEvents.length, 1);
+  assert.equal(tickOpen.newAlertEvents[0].eventKind, 'auto_entry');
+  assert.ok(tickOpen.nextState.recentAlertEvents && tickOpen.nextState.recentAlertEvents.length === 1);
+
+  // 2. Без авторизації приватні події приховані, з авторизацією — доступні
+  const guestView = maskAutonomousStateForClient({
+    state: tickOpen.nextState,
+    storageDriver: 'upstash_redis',
+    bucketName: 'upstash',
+    objectName: 'quantpulse-state.json',
+    requiresSecret: true,
+    authorized: false,
+  });
+  assert.deepEqual(guestView.recentAlertEvents, []);
+
+  const authView = maskAutonomousStateForClient({
+    state: tickOpen.nextState,
+    storageDriver: 'upstash_redis',
+    bucketName: 'upstash',
+    objectName: 'quantpulse-state.json',
+    requiresSecret: false,
+    authorized: true,
+  });
+  assert.equal(authView.recentAlertEvents?.length, 1);
+
+  // 3. Потім угода закривається по TP1 + TP2 (навіть коли браузер закритий)
+  const tickClose = runAutonomousBotTick({
+    state: tickOpen.nextState,
+    analyses: [],
+    barsByPositionKey: new Map([
+      [
+        'futures:BTCUSDT:1h',
+        {
+          atr: 500,
+          bars: [
+            { openTime: baseTime + 120_000, closeTime: baseTime + 3_599_999, high: 51_000, low: 49_950, close: 50_950 },
+            { openTime: baseTime + 3_600_000, closeTime: baseTime + 7_199_999, high: 51_800, low: 50_800, close: 51_750 },
+          ],
+        },
+      ],
+    ]),
+    now: baseTime + 7_200_000,
+  });
+  assert.equal(tickClose.closedTrades.length, 2);
+  assert.ok((tickClose.nextState.recentAlertEvents?.length ?? 0) === 3); // 1 вхід + 2 виходи (TP1_PARTIAL + TP2)
+  assert.equal(tickClose.nextState.recentAlertEvents?.[0].eventKind, 'trade_close');
+
+  // 4. mergeAlertLogs прибирає локальний дублікат сигналу в межах 90с, але лишає старіші та виходи
+  const localDuplicate = {
+    id: 'al_BTCUSDT_local',
+    timestamp: baseTime + 55_000,
+    symbol: 'BTCUSDT',
+    marketMode: 'futures' as const,
+    timeframe: '1h' as const,
+    direction: 'LONG' as const,
+    confidenceScore: 76,
+    entryPrice: 50_000,
+    stopLoss: 49_250,
+    takeProfit1: 50_900,
+    takeProfit2: 51_600,
+    channels: ['app', 'telegram'] as ('app' | 'telegram' | 'cron')[],
+    telegramStatus: 'sent' as const,
+    message: 'Локальний сигнал',
+  };
+  const olderLocal = {
+    ...localDuplicate,
+    id: 'al_ETH_old',
+    symbol: 'ETHUSDT',
+    timestamp: baseTime - 600_000,
+  };
+  const merged = mergeAlertLogs([localDuplicate, olderLocal], tickClose.nextState.recentAlertEvents ?? [], 100);
+  assert.equal(merged.length, 4); // 2 виходи + 1 24/7 авто-вхід (замінив localDuplicate) + 1 старий ETH
+  assert.equal(merged.some((x) => x.id === 'al_BTCUSDT_local'), false);
+  assert.equal(merged.some((x) => x.id === 'al_ETH_old'), true);
+});
+
 

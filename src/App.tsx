@@ -25,6 +25,7 @@ import {
   playSignalChime,
   sendBrowserNotification,
 } from './utils/clientApi';
+import { mergeAlertLogs } from './utils/autonomousEngine';
 import { recalcChannelPosition } from './utils/indicators';
 import {
   assessSignalCorrelation,
@@ -356,6 +357,25 @@ function QuantPulseApp() {
       }
       return nextInfo;
     });
+
+    if (data.authorized && Array.isArray(data.recentAlertEvents) && data.recentAlertEvents.length > 0) {
+      const serverEvents = data.recentAlertEvents;
+      setAlertLog((prev) => {
+        const merged = mergeAlertLogs(prev, serverEvents, 100);
+        if (
+          merged.length === prev.length &&
+          merged.every(
+            (m, i) =>
+              m.id === prev[i]?.id &&
+              m.timestamp === prev[i]?.timestamp &&
+              m.telegramStatus === prev[i]?.telegramStatus,
+          )
+        ) {
+          return prev;
+        }
+        return merged;
+      });
+    }
   }, []);
 
   const syncAutonomousStatus = useCallback(
@@ -1570,7 +1590,21 @@ function QuantPulseApp() {
               if (serverConfig) setBotConfig({ ...DEFAULT_CONFIG, ...serverConfig });
               showToast('Синхронізовано із сервером', 'Локальний симулятор оновлено даними з хмарного 24/7 сховища.');
             }}
-            onClearAlerts={() => setAlertLog([])}
+            onClearAlerts={() => {
+              setAlertLog([]);
+              if (serverAutonomousRef.current.authorized) {
+                const secret = notificationsRef.current.cronWebhookSecret.trim();
+                const headers: Record<string, string> = {
+                  'Content-Type': 'application/json',
+                  ...(secret ? { 'x-cron-secret': secret } : {}),
+                };
+                fetch('/api/bot/autonomous/sync', {
+                  method: 'POST',
+                  headers,
+                  body: JSON.stringify({ clearAlertEvents: true }),
+                }).catch(() => undefined);
+              }
+            }}
           />
         )}
       </main>

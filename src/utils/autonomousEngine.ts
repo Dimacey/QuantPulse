@@ -9,11 +9,13 @@ import {
 } from './paperTrading';
 import { evaluateSetupFreshness } from './setupFreshness';
 import type {
+  AlertLogItem,
   AutonomousBotState,
   AutonomousStatusResponse,
   AutonomousTickLog,
   BotConfig,
   ClosedPaperTrade,
+  ExitReason,
   MarketMode,
   PaperPosition,
   PortfolioState,
@@ -211,6 +213,79 @@ export function sanitizePortfolioState(raw: Partial<PortfolioState> | undefined 
   };
 }
 
+export function formatAutonomousExitReasonUk(reason: ExitReason): string {
+  switch (reason) {
+    case 'TP1_PARTIAL':
+      return 'TP1 (50%)';
+    case 'TP2':
+      return 'TP2 (Фініш)';
+    case 'STOP_LOSS':
+      return 'Stop-Loss / Трейлінг';
+    case 'LIQUIDATION':
+      return 'Ліквідація';
+    case 'MANUAL':
+      return 'Закрито вручну';
+    default:
+      return reason;
+  }
+}
+
+export function sanitizeAlertEvents(raw: unknown): AlertLogItem[] {
+  if (!Array.isArray(raw)) return [];
+  return raw
+    .filter(
+      (item): item is AlertLogItem =>
+        Boolean(
+          item &&
+            typeof item.id === 'string' &&
+            typeof item.timestamp === 'number' &&
+            Number.isFinite(item.timestamp) &&
+            SYMBOL_RE.test(String(item.symbol || '')) &&
+            (item.direction === 'LONG' || item.direction === 'SHORT'),
+        ),
+    )
+    .slice(0, 100);
+}
+
+export function mergeAlertLogs(
+  localLogs: AlertLogItem[],
+  serverLogs: AlertLogItem[],
+  limit = 100,
+): AlertLogItem[] {
+  const merged = new Map<string, AlertLogItem>();
+
+  // 1. Локальні браузерні записи
+  for (const item of localLogs) {
+    merged.set(item.id, item);
+  }
+
+  // 2. Серверні 24/7 записи мають пріоритет по id та замінюють дублікат сигналу в межах 90 с
+  for (const srv of serverLogs) {
+    const srvKind = srv.eventKind ?? 'signal';
+    if (srvKind !== 'trade_close') {
+      for (const [existingId, existing] of merged.entries()) {
+        if (existingId === srv.id) continue;
+        const exKind = existing.eventKind ?? 'signal';
+        if (exKind === 'trade_close') continue;
+        if (
+          existing.marketMode === srv.marketMode &&
+          existing.symbol === srv.symbol &&
+          existing.timeframe === srv.timeframe &&
+          existing.direction === srv.direction &&
+          Math.abs(existing.timestamp - srv.timestamp) <= 90_000
+        ) {
+          merged.delete(existingId);
+        }
+      }
+    }
+    merged.set(srv.id, srv);
+  }
+
+  return Array.from(merged.values())
+    .sort((a, b) => b.timestamp - a.timestamp)
+    .slice(0, limit);
+}
+
 export function createInitialAutonomousState(now = Date.now()): AutonomousBotState {
   return {
     version: 1,
@@ -226,6 +301,7 @@ export function createInitialAutonomousState(now = Date.now()): AutonomousBotSta
     tickCount: 0,
     lastTickSummaryUk: null,
     recentTickLogs: [],
+    recentAlertEvents: [],
     analytics: { tabViews: {}, updatedAt: now },
     updatedAt: now,
   };
@@ -254,6 +330,8 @@ export function normalizeAutonomousState(raw: unknown, now = Date.now()): Autono
         .slice(0, 25)
     : [];
 
+  const recentAlertEvents = sanitizeAlertEvents(obj.recentAlertEvents);
+
   const rawAnalytics = obj.analytics;
   const analytics: TabAnalyticsState = {
     tabViews: sanitizeTabViews(rawAnalytics?.tabViews),
@@ -277,6 +355,7 @@ export function normalizeAutonomousState(raw: unknown, now = Date.now()): Autono
     tickCount: typeof obj.tickCount === 'number' && obj.tickCount >= 0 ? obj.tickCount : 0,
     lastTickSummaryUk: typeof obj.lastTickSummaryUk === 'string' ? obj.lastTickSummaryUk : null,
     recentTickLogs,
+    recentAlertEvents,
     analytics,
     updatedAt: typeof obj.updatedAt === 'number' ? obj.updatedAt : now,
   };
@@ -292,6 +371,7 @@ export interface AutonomousTickResult {
   triggeredSignals: SignalAnalysis[];
   openedPositions: PaperPosition[];
   closedTrades: ClosedPaperTrade[];
+  newAlertEvents: AlertLogItem[];
   telegramMessages: string[];
   notes: string[];
   summaryUk: string;
@@ -524,6 +604,72 @@ export function runAutonomousBotTick(params: {
     telegramMessages.push(formatAutonomousSignalTelegramHtml(sig, openedPos));
   }
 
+  const newAlertEvents: AlertLogItem[] = [];
+  const defaultTgStatus: AlertLogItem['telegramStatus'] = params.state.telegramEnabled
+    ? 'sent'
+    : 'skipped';
+  const defaultChannels: AlertLogItem['channels'] = params.state.telegramEnabled
+    ? ['cron', 'telegram']
+    : ['cron'];
+
+  for (const t of closedTrades) {
+    const sign = t.netPnlUsdt >= 0 ? '+' : '';
+    newAlertEvents.push({
+      id: `srv_close_${t.id}`,
+      timestamp: t.closedAt,
+      eventKind: 'trade_close',
+      symbol: t.symbol,
+      marketMode: t.marketMode,
+      timeframe: t.timeframe ?? cfg.timeframe,
+      direction: t.direction,
+      confidenceScore: t.confidenceScore,
+      entryPrice: t.entryPrice,
+      stopLoss: t.exitPrice,
+      takeProfit1: t.exitPrice,
+      takeProfit2: t.exitPrice,
+      exitPrice: t.exitPrice,
+      exitReason: t.exitReason,
+      netPnlUsdt: t.netPnlUsdt,
+      pnlPct: t.pnlPct,
+      marginUsdt: t.marginUsdt,
+      leverage: t.leverage,
+      channels: defaultChannels,
+      telegramStatus: defaultTgStatus,
+      message: `24/7 Вихід · ${formatAutonomousExitReasonUk(t.exitReason)} · ${sign}${t.netPnlUsdt.toFixed(2)} USDT (${sign}${t.pnlPct.toFixed(2)}%)`,
+    });
+  }
+
+  for (const sig of triggeredSignals) {
+    const openedPos = openedPositions.find(
+      (p) => p.symbol === sig.symbol && p.marketMode === sig.marketMode,
+    );
+    const dir: 'LONG' | 'SHORT' = sig.direction === 'SHORT' ? 'SHORT' : 'LONG';
+    newAlertEvents.push({
+      id: `srv_${openedPos ? 'entry' : 'sig'}_${sig.marketMode}_${sig.symbol}_${sig.timeframe}_${now}`,
+      timestamp: now,
+      eventKind: openedPos ? 'auto_entry' : 'signal',
+      symbol: sig.symbol,
+      marketMode: sig.marketMode,
+      timeframe: sig.timeframe,
+      direction: dir,
+      confidenceScore: sig.confidenceScore,
+      entryPrice: openedPos ? openedPos.entryPrice : sig.entryPrice,
+      stopLoss: openedPos ? openedPos.stopLoss : sig.stopLoss,
+      takeProfit1: openedPos ? openedPos.takeProfit1 : sig.takeProfit1,
+      takeProfit2: openedPos ? openedPos.takeProfit2 : sig.takeProfit2,
+      marginUsdt: openedPos?.marginUsdt,
+      leverage: openedPos?.leverage,
+      channels: defaultChannels,
+      telegramStatus: defaultTgStatus,
+      message: openedPos
+        ? `24/7 Авто-вхід (${openedPos.leverage}x · маржа ${openedPos.marginUsdt.toFixed(2)} USDT) · R:R 1:${sig.riskRewardRatio}`
+        : sig.summaryUk,
+    });
+  }
+
+  const prevAlerts = sanitizeAlertEvents(params.state.recentAlertEvents);
+  const nextAlertEvents = mergeAlertLogs(prevAlerts, newAlertEvents, 100);
+
   const summaryUk = `Пари: ${params.analyses.length} · Сигнали: ${triggeredSignals.length} · Відкрито: ${openedPositions.length} · Закрито: ${closedTrades.length}`;
   const tickLog: AutonomousTickLog = {
     id: `tick_${now}`,
@@ -545,6 +691,7 @@ export function runAutonomousBotTick(params: {
     tickCount: params.state.tickCount + 1,
     lastTickSummaryUk: summaryUk,
     recentTickLogs: [tickLog, ...params.state.recentTickLogs].slice(0, 25),
+    recentAlertEvents: nextAlertEvents,
     updatedAt: now,
   };
 
@@ -553,6 +700,7 @@ export function runAutonomousBotTick(params: {
     triggeredSignals,
     openedPositions,
     closedTrades,
+    newAlertEvents,
     telegramMessages,
     notes,
     summaryUk,
@@ -596,6 +744,7 @@ export function maskAutonomousStateForClient(params: {
     tickCount: state.tickCount,
     lastTickSummaryUk: state.lastTickSummaryUk,
     recentTickLogs: authorized ? state.recentTickLogs : [],
+    recentAlertEvents: authorized ? (state.recentAlertEvents ?? []) : [],
     updatedAt: state.updatedAt,
   };
 }

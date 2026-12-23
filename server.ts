@@ -921,6 +921,22 @@ async function createServer() {
         }
       }
 
+      if (tickResult.newAlertEvents.length > 0 && tickResult.nextState.recentAlertEvents) {
+        const newIds = new Set(tickResult.newAlertEvents.map((e) => e.id));
+        const actualStatus = !shouldSendTg
+          ? ('skipped' as const)
+          : telegramSent > 0
+            ? ('sent' as const)
+            : ('error' as const);
+        const actualChannels: ('cron' | 'telegram')[] =
+          actualStatus === 'sent' ? ['cron', 'telegram'] : ['cron'];
+        tickResult.nextState.recentAlertEvents = tickResult.nextState.recentAlertEvents.map((item) =>
+          newIds.has(item.id)
+            ? { ...item, telegramStatus: actualStatus, channels: actualChannels }
+            : item,
+        );
+      }
+
       if (tickResult.nextState.recentTickLogs.length > 0) {
         tickResult.nextState.recentTickLogs[0] = {
           ...tickResult.nextState.recentTickLogs[0],
@@ -1736,6 +1752,8 @@ async function createServer() {
           telegramBotToken: nextToken,
           telegramChatId: nextChatId,
           portfolio: nextPortfolio,
+          recentAlertEvents:
+            body.clearAlertEvents === true ? [] : (current.recentAlertEvents ?? []),
           analytics: nextAnalytics,
           updatedAt: Date.now(),
         };

@@ -691,12 +691,17 @@ export function NotificationsView({
         </section>
       </div>
 
-      {/* Журнал доставлених сигналів */}
+      {/* Журнал доставлених сигналів (локальні + хмарні 24/7 входи й виходи) */}
       <section className="rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900/70 overflow-hidden">
-        <div className="flex items-center justify-between px-4 py-3 border-b border-slate-200 dark:border-slate-800">
-          <h3 className="text-sm font-semibold text-slate-900 dark:text-slate-100">
-            Журнал сповіщень ({alertLog.length})
-          </h3>
+        <div className="flex flex-wrap items-center justify-between gap-2 px-4 py-3 border-b border-slate-200 dark:border-slate-800">
+          <div>
+            <h3 className="text-sm font-semibold text-slate-900 dark:text-slate-100">
+              Журнал сповіщень ({alertLog.length})
+            </h3>
+            <p className="text-[11px] text-slate-500 dark:text-slate-400">
+              Обʼєднана стрічка браузерних сигналів та автономних 24/7 входів і виходів із хмарного сховища
+            </p>
+          </div>
           {alertLog.length > 0 && (
             <button
               type="button"
@@ -708,43 +713,97 @@ export function NotificationsView({
           )}
         </div>
 
+        {serverStatus?.enabled && serverStatus?.requiresSecret && !serverStatus?.authorized && (
+          <div className="mx-4 mt-3 flex items-center gap-2 rounded-lg border border-amber-500/30 bg-amber-500/5 px-3 py-2 text-xs text-amber-700 dark:text-amber-300">
+            <Lock className="h-3.5 w-3.5 shrink-0" />
+            <span>
+              Введіть <span className="font-mono font-semibold">CRON_SECRET</span> вище й натисніть «Увійти», щоб автоматично завантажити всі нічні 24/7 входи та виходи з хмарного сховища.
+            </span>
+          </div>
+        )}
+
         {alertLog.length === 0 ? (
           <div className="p-6 text-center text-xs text-slate-500 dark:text-slate-400">
-            Підтверджених сигналів поки немає. Щойно алгоритм зафіксує високий конфлюенс, сповіщення зʼявиться тут.
+            Підтверджених сигналів і 24/7 угод поки немає. Щойно алгоритм зафіксує вхід або вихід, запис зʼявиться тут.
           </div>
         ) : (
           <div className="divide-y divide-slate-200 dark:divide-slate-800/70 text-xs">
-            {alertLog.map((a) => (
-              <div key={a.id} className="p-4 flex flex-col sm:flex-row sm:items-center justify-between gap-2">
-                <div>
-                  <div className="font-mono font-semibold text-slate-900 dark:text-slate-100">
-                    {a.symbol} ·{' '}
-                    <span className={a.direction === 'LONG' ? 'text-emerald-500' : 'text-rose-500'}>
-                      {a.direction}
-                    </span>{' '}
-                    · {a.confidenceScore}/100 · {a.timeframe}
+            {alertLog.map((a) => {
+              const kind = a.eventKind ?? 'signal';
+              const isCloud = a.channels.includes('cron');
+              const isClose = kind === 'trade_close';
+              const isAutoEntry = kind === 'auto_entry';
+              const pnlPositive = (a.netPnlUsdt ?? 0) >= 0;
+
+              return (
+                <div key={a.id} className="p-4 flex flex-col sm:flex-row sm:items-center justify-between gap-2">
+                  <div className="space-y-1">
+                    <div className="flex flex-wrap items-center gap-2 font-mono font-semibold text-slate-900 dark:text-slate-100">
+                      <span>
+                        {a.symbol} ·{' '}
+                        <span className={a.direction === 'LONG' ? 'text-emerald-500' : 'text-rose-500'}>
+                          {a.direction}
+                        </span>{' '}
+                        · {a.confidenceScore}/100 · {a.timeframe}
+                      </span>
+
+                      {isAutoEntry && (
+                        <span className="rounded border border-sky-500/40 bg-sky-500/10 px-1.5 py-0.5 text-[10px] font-sans font-semibold text-sky-600 dark:text-sky-300">
+                          24/7 Авто-вхід{a.leverage ? ` · ${a.leverage}x` : ''}
+                        </span>
+                      )}
+
+                      {isClose && (
+                        <span
+                          className={`rounded border px-1.5 py-0.5 text-[10px] font-sans font-semibold ${
+                            pnlPositive
+                              ? 'border-emerald-500/40 bg-emerald-500/10 text-emerald-600 dark:text-emerald-300'
+                              : 'border-rose-500/40 bg-rose-500/10 text-rose-600 dark:text-rose-300'
+                          }`}
+                        >
+                          24/7 Вихід · {a.exitReason ?? 'CLOSED'}
+                        </span>
+                      )}
+
+                      {!isAutoEntry && !isClose && isCloud && (
+                        <span className="rounded border border-slate-300 dark:border-slate-700 px-1.5 py-0.5 text-[10px] font-sans text-slate-600 dark:text-slate-300">
+                          24/7 Хмара
+                        </span>
+                      )}
+                    </div>
+
+                    <div className="text-slate-500 dark:text-slate-400">
+                      {isClose ? (
+                        <>
+                          {a.message} · Вхід {formatPrice(a.entryPrice)} → Вихід{' '}
+                          {formatPrice(a.exitPrice ?? a.takeProfit1)}
+                        </>
+                      ) : (
+                        <>
+                          {a.message} · {isAutoEntry ? 'Факт. вхід' : 'Вхід'} {formatPrice(a.entryPrice)} · SL{' '}
+                          {formatPrice(a.stopLoss)} · TP1 {formatPrice(a.takeProfit1)}
+                        </>
+                      )}
+                    </div>
                   </div>
-                  <div className="text-slate-500 dark:text-slate-400 mt-0.5">
-                    {a.message} · Вхід {formatPrice(a.entryPrice)} · SL {formatPrice(a.stopLoss)} · TP1{' '}
-                    {formatPrice(a.takeProfit1)}
+                  <div className="text-right font-mono tabular-nums text-[11px] text-slate-500 shrink-0">
+                    <div>{formatTimeUk(a.timestamp)}</div>
+                    <div>
+                      Telegram:{' '}
+                      {a.telegramStatus === 'sent'
+                        ? 'надіслано'
+                        : a.telegramStatus === 'error'
+                          ? 'помилка'
+                          : 'вимкнено'}
+                    </div>
                   </div>
                 </div>
-                <div className="text-right font-mono tabular-nums text-[11px] text-slate-500">
-                  <div>{formatTimeUk(a.timestamp)}</div>
-                  <div>
-                    Telegram:{' '}
-                    {a.telegramStatus === 'sent'
-                      ? 'надіслано'
-                      : a.telegramStatus === 'error'
-                        ? 'помилка'
-                        : 'вимкнено'}
-                  </div>
-                </div>
-              </div>
-            ))}
+              );
+            })}
           </div>
         )}
       </section>
     </div>
   );
 }
+
