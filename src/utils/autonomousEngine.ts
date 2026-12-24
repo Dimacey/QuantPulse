@@ -15,6 +15,7 @@ import type {
   AutonomousTickLog,
   BotConfig,
   ClosedPaperTrade,
+  DataSourceType,
   ExitReason,
   MarketMode,
   PaperPosition,
@@ -408,6 +409,7 @@ export function normalizeAutonomousState(raw: unknown, now = Date.now()): Autono
 
 export interface PositionCatchupBars {
   atr: number;
+  source?: DataSourceType;
   bars: Array<{ openTime: number; closeTime: number; high: number; low: number; close: number }>;
 }
 
@@ -468,6 +470,91 @@ export function formatAutonomousTradeCloseHtml(trade: ClosedPaperTrade): string 
   ].join('\n');
 }
 
+const TG_TOKEN_FORMAT_RE = /^\d{6,16}:[A-Za-z0-9_-]{25,64}$/;
+const TG_CHAT_ID_FORMAT_RE = /^-?\d{5,20}$/;
+
+export async function sendTelegramWithRetry(params: {
+  botToken: string;
+  chatId: string;
+  htmlText: string;
+  apiBase?: string;
+  timeoutMs?: number;
+  retryDelayMs?: number;
+  maxAttempts?: number;
+  fetchImpl?: typeof fetch;
+}): Promise<{ ok: boolean; error?: string; attempts: number }> {
+  const token = params.botToken.trim();
+  const chatId = params.chatId.trim();
+  if (!TG_TOKEN_FORMAT_RE.test(token)) {
+    return { ok: false, error: 'Некоректний формат токена Telegram-бота.', attempts: 0 };
+  }
+  if (!TG_CHAT_ID_FORMAT_RE.test(chatId)) {
+    return { ok: false, error: 'Некоректний формат Chat ID (очікується число).', attempts: 0 };
+  }
+
+  const apiBase = params.apiBase ?? 'https://api.telegram.org';
+  const url = `${apiBase}/bot${token}/sendMessage`;
+  const timeoutMs = params.timeoutMs ?? 8000;
+  const baseRetryDelayMs = params.retryDelayMs ?? 1200;
+  const maxAttempts = Math.max(1, Math.min(3, params.maxAttempts ?? 2));
+  const doFetch = params.fetchImpl ?? fetch;
+
+  let lastError = 'Мережева помилка при зверненні до Telegram Bot API.';
+
+  for (let attempt = 1; attempt <= maxAttempts; attempt++) {
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), timeoutMs);
+    let shouldRetry = false;
+    let retryAfterMs = baseRetryDelayMs;
+
+    try {
+      const resp = await doFetch(url, {
+        method: 'POST',
+        signal: controller.signal,
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          chat_id: chatId,
+          text: params.htmlText,
+          parse_mode: 'HTML',
+          disable_web_page_preview: true,
+        }),
+      });
+      const data = (await resp.json().catch(() => ({}))) as {
+        ok?: boolean;
+        description?: string;
+        parameters?: { retry_after?: number };
+      };
+      if (resp.ok && data.ok) {
+        return { ok: true, attempts: attempt };
+      }
+      lastError = data.description
+        ? `Telegram відхилив запит: ${data.description}`
+        : `Помилка Telegram HTTP ${resp.status}`;
+
+      if (resp.status === 429 || resp.status >= 500) {
+        shouldRetry = true;
+        const raSec = Number(data.parameters?.retry_after);
+        if (Number.isFinite(raSec) && raSec > 0) {
+          retryAfterMs = Math.min(2500, raSec * 1000);
+        }
+      }
+    } catch {
+      lastError = 'Мережева помилка при зверненні до Telegram Bot API.';
+      shouldRetry = true;
+    } finally {
+      clearTimeout(timer);
+    }
+
+    if (!shouldRetry || attempt >= maxAttempts) {
+      return { ok: false, error: lastError, attempts: attempt };
+    }
+
+    await new Promise((resolve) => setTimeout(resolve, retryAfterMs));
+  }
+
+  return { ok: false, error: lastError, attempts: maxAttempts };
+}
+
 export function runAutonomousBotTick(params: {
   state: AutonomousBotState;
   analyses: SignalAnalysis[];
@@ -509,8 +596,17 @@ export function runAutonomousBotTick(params: {
       const catchup = params.barsByPositionKey?.get(posKey);
       const sig = sigMap.get(posKey) ?? sigMap.get(pos.symbol);
 
-      const bars = catchup?.bars ?? sig?.recentBars;
-      const atr = catchup?.atr ?? sig?.atr ?? 0;
+      // Сувора заборона: ніколи не оцінювати і не закривати реальні позиції на синтетичних офлайн-свічках
+      const catchupOffline = catchup?.source === 'offline_sim';
+      const liveSig = sig && sig.dataSource !== 'offline_sim' ? sig : undefined;
+      const bars = !catchupOffline && catchup?.bars?.length ? catchup.bars : liveSig?.recentBars;
+      const atr = !catchupOffline && catchup?.bars?.length ? catchup.atr : (liveSig?.atr ?? 0);
+
+      if (catchupOffline && !liveSig) {
+        notes.push(`Пропущено перевірку ${pos.symbol}: Binance тимчасово недоступний (офлайн-режим)`);
+        nextPositions.push(pos);
+        continue;
+      }
 
       if (bars && bars.length > 0) {
         const res = evaluatePositionAcrossCandles(pos, bars, cfg, atr, now);
@@ -523,8 +619,8 @@ export function runAutonomousBotTick(params: {
         if (res.updatedPos) {
           nextPositions.push(res.updatedPos);
         }
-      } else if (sig) {
-        const tick = evaluatePositionTick(pos, sig.price, sig.price, cfg, now, atr);
+      } else if (liveSig) {
+        const tick = evaluatePositionTick(pos, liveSig.price, liveSig.price, cfg, now, atr);
         balanceUsdt += tick.releasedCapitalUsdt;
         newClosed.push(...tick.closedTrades);
         if (tick.eventNote) notes.push(tick.eventNote);
@@ -535,6 +631,9 @@ export function runAutonomousBotTick(params: {
           nextPositions.push(tick.updatedPos);
         }
       } else {
+        if (sig?.dataSource === 'offline_sim') {
+          notes.push(`Пропущено перевірку ${pos.symbol}: Binance тимчасово недоступний (офлайн-режим)`);
+        }
         nextPositions.push(pos);
       }
     }
@@ -562,8 +661,13 @@ export function runAutonomousBotTick(params: {
   const openedPositions: PaperPosition[] = [];
   const minConf = Math.max(cfg.minConfidence, params.state.minAlertConfidence);
   const symbolSignalMap = new Map(params.analyses.map((s) => [s.symbol, s]));
+  let skippedOfflineEntries = 0;
 
   for (const sig of params.analyses) {
+    if (sig.dataSource === 'offline_sim') {
+      skippedOfflineEntries += 1;
+      continue;
+    }
     const isConfirmed =
       sig.lifecycle === 'CONFIRMED_LONG' || sig.lifecycle === 'CONFIRMED_SHORT';
     if (!isConfirmed || sig.confidenceScore < minConf || sig.direction === 'NEUTRAL') {
@@ -696,10 +800,17 @@ export function runAutonomousBotTick(params: {
     });
   }
 
+  if (skippedOfflineEntries > 0 && skippedOfflineEntries === params.analyses.length) {
+    notes.push('Binance API тимчасово недоступний — відкриття й перевірку 24/7 угод призупинено');
+  }
+
   const prevAlerts = sanitizeAlertEvents(params.state.recentAlertEvents);
   const nextAlertEvents = mergeAlertLogs(prevAlerts, newAlertEvents, 100);
 
-  const summaryUk = `Пари: ${params.analyses.length} · Сигнали: ${triggeredSignals.length} · Відкрито: ${openedPositions.length} · Закрито: ${closedTrades.length}`;
+  const summaryUk =
+    skippedOfflineEntries > 0 && skippedOfflineEntries === params.analyses.length
+      ? `Пари: ${params.analyses.length} (офлайн-пауза) · Відкрито: 0 · Закрито: ${closedTrades.length}`
+      : `Пари: ${params.analyses.length} · Сигнали: ${triggeredSignals.length} · Відкрито: ${openedPositions.length} · Закрито: ${closedTrades.length}`;
   const tickLog: AutonomousTickLog = {
     id: `tick_${now}`,
     timestamp: now,

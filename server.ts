@@ -19,6 +19,7 @@ import {
   sanitizeAlertEvents,
   sanitizeBotConfig,
   sanitizePortfolioState,
+  sendTelegramWithRetry,
   shouldPersistAwakeTickResult,
   shouldRunAwakeAutonomousCheck,
   VALID_SPA_TABS,
@@ -226,6 +227,13 @@ function parseBinanceKlines(raw: unknown[][]): Candle[] {
   }));
 }
 
+const BINANCE_SPOT_MIRRORS = [
+  'https://data-api.binance.vision',
+  'https://api.binance.com',
+  'https://api1.binance.com',
+  'https://api2.binance.com',
+] as const;
+
 async function getMarketCandles(
   symbol: string,
   timeframe: Timeframe,
@@ -235,18 +243,18 @@ async function getMarketCandles(
   const key = `${marketMode}:${symbol}:${timeframe}:${limit}`;
   const symKey = `${marketMode}:${symbol}`;
   const cached = klineCache.get(key);
-  if (cached && Date.now() - cached.fetchedAt < 4_000) {
+  if (cached && cached.source !== 'offline_sim' && Date.now() - cached.fetchedAt < 4_000) {
     symbolDataSources.set(symKey, cached.source);
     return { candles: cached.candles, source: cached.source };
   }
 
-  try {
-    if (marketMode === 'futures') {
-      const fapiUrl = `https://fapi.binance.com/fapi/v1/klines?symbol=${encodeURIComponent(
-        symbol,
-      )}&interval=${encodeURIComponent(timeframe)}&limit=${limit}`;
+  if (marketMode === 'futures') {
+    const fapiUrl = `https://fapi.binance.com/fapi/v1/klines?symbol=${encodeURIComponent(
+      symbol,
+    )}&interval=${encodeURIComponent(timeframe)}&limit=${limit}`;
+    for (let attempt = 0; attempt < 2; attempt++) {
       try {
-        const raw = await fetchJsonWithTimeout<unknown[][]>(fapiUrl, 4500);
+        const raw = await fetchJsonWithTimeout<unknown[][]>(fapiUrl, 3800);
         if (Array.isArray(raw) && raw.length >= 60) {
           const candles = parseBinanceKlines(raw);
           klineCache.set(key, { candles, source: 'binance_fapi', fetchedAt: Date.now() });
@@ -254,26 +262,40 @@ async function getMarketCandles(
           return { candles, source: 'binance_fapi' };
         }
       } catch {
-        // Якщо fapi.binance.com повернув 451 у дата-центрі, fallback на data-api.binance.vision
+        if (attempt === 0) {
+          await new Promise((resolve) => setTimeout(resolve, 250));
+        }
       }
     }
-
-    const visionUrl = `https://data-api.binance.vision/api/v3/klines?symbol=${encodeURIComponent(
-      symbol,
-    )}&interval=${encodeURIComponent(timeframe)}&limit=${limit}`;
-    const raw = await fetchJsonWithTimeout<unknown[][]>(visionUrl, 4500);
-    if (Array.isArray(raw) && raw.length >= 60) {
-      const candles = parseBinanceKlines(raw);
-      klineCache.set(key, { candles, source: 'binance_vision', fetchedAt: Date.now() });
-      symbolDataSources.set(symKey, 'binance_vision');
-      return { candles, source: 'binance_vision' };
-    }
-  } catch {
-    // Продовжуємо до детермінованої локальної симуляції
   }
 
+  // Послідовно перевіряємо резервні дзеркала Binance + фінальний короткий повтор Vision
+  const mirrorUrls = [
+    ...BINANCE_SPOT_MIRRORS,
+    BINANCE_SPOT_MIRRORS[0],
+  ];
+  for (let i = 0; i < mirrorUrls.length; i++) {
+    const base = mirrorUrls[i];
+    const url = `${base}/api/v3/klines?symbol=${encodeURIComponent(
+      symbol,
+    )}&interval=${encodeURIComponent(timeframe)}&limit=${limit}`;
+    try {
+      const raw = await fetchJsonWithTimeout<unknown[][]>(url, i === mirrorUrls.length - 1 ? 4500 : 3500);
+      if (Array.isArray(raw) && raw.length >= 60) {
+        const candles = parseBinanceKlines(raw);
+        klineCache.set(key, { candles, source: 'binance_vision', fetchedAt: Date.now() });
+        symbolDataSources.set(symKey, 'binance_vision');
+        return { candles, source: 'binance_vision' };
+      }
+    } catch {
+      if (i === mirrorUrls.length - 2) {
+        await new Promise((resolve) => setTimeout(resolve, 350));
+      }
+    }
+  }
+
+  // Не затираємо існуючий кеш реальних свічок синтетичними даними
   const fallback = generateSyntheticCandles(symbol, timeframe, limit, Date.now());
-  klineCache.set(key, { candles: fallback, source: 'offline_sim', fetchedAt: Date.now() });
   symbolDataSources.set(symKey, 'offline_sim');
   return { candles: fallback, source: 'offline_sim' };
 }
@@ -291,25 +313,27 @@ async function fetchBinanceBatch(
       symbol,
     )}&interval=${encodeURIComponent(timeframe)}&limit=${limit}${endParam}`;
     try {
-      const raw = await fetchJsonWithTimeout<unknown[][]>(fapiUrl, 5000);
+      const raw = await fetchJsonWithTimeout<unknown[][]>(fapiUrl, 4500);
       if (Array.isArray(raw) && raw.length > 0) {
         return { candles: parseBinanceKlines(raw), source: 'binance_fapi' };
       }
     } catch {
-      // fallback на data-api.binance.vision
+      // fallback на дзеркала Spot / Vision
     }
   }
 
-  const visionUrl = `https://data-api.binance.vision/api/v3/klines?symbol=${encodeURIComponent(
-    symbol,
-  )}&interval=${encodeURIComponent(timeframe)}&limit=${limit}${endParam}`;
-  try {
-    const raw = await fetchJsonWithTimeout<unknown[][]>(visionUrl, 5000);
-    if (Array.isArray(raw) && raw.length > 0) {
-      return { candles: parseBinanceKlines(raw), source: 'binance_vision' };
+  for (const base of BINANCE_SPOT_MIRRORS) {
+    const url = `${base}/api/v3/klines?symbol=${encodeURIComponent(
+      symbol,
+    )}&interval=${encodeURIComponent(timeframe)}&limit=${limit}${endParam}`;
+    try {
+      const raw = await fetchJsonWithTimeout<unknown[][]>(url, 4500);
+      if (Array.isArray(raw) && raw.length > 0) {
+        return { candles: parseBinanceKlines(raw), source: 'binance_vision' };
+      }
+    } catch {
+      // пробуємо наступне дзеркало
     }
-  } catch {
-    // ігноруємо мережевий збій
   }
   return null;
 }
@@ -605,42 +629,16 @@ async function sendTelegramMessage(
   chatId: string,
   htmlText: string,
 ): Promise<{ ok: boolean; error?: string }> {
-  if (!TELEGRAM_TOKEN_RE.test(botToken.trim())) {
-    return { ok: false, error: 'Некоректний формат токена Telegram-бота.' };
-  }
-  if (!CHAT_ID_RE.test(chatId.trim())) {
-    return { ok: false, error: 'Некоректний формат Chat ID (очікується число).' };
-  }
-  const url = `${TELEGRAM_API_BASE}/bot${botToken.trim()}/sendMessage`;
-  const controller = new AbortController();
-  const timer = setTimeout(() => controller.abort(), 8000);
-  try {
-    const resp = await fetch(url, {
-      method: 'POST',
-      signal: controller.signal,
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({
-        chat_id: chatId.trim(),
-        text: htmlText,
-        parse_mode: 'HTML',
-        disable_web_page_preview: true,
-      }),
-    });
-    const data = (await resp.json()) as { ok?: boolean; description?: string };
-    if (!resp.ok || !data.ok) {
-      return {
-        ok: false,
-        error: data.description
-          ? `Telegram відхилив запит: ${data.description}`
-          : 'Не вдалося надіслати повідомлення в Telegram.',
-      };
-    }
-    return { ok: true };
-  } catch {
-    return { ok: false, error: 'Мережева помилка при зверненні до Telegram Bot API.' };
-  } finally {
-    clearTimeout(timer);
-  }
+  const res = await sendTelegramWithRetry({
+    botToken,
+    chatId,
+    htmlText,
+    apiBase: TELEGRAM_API_BASE,
+    timeoutMs: 8000,
+    retryDelayMs: 1200,
+    maxAttempts: 2,
+  });
+  return { ok: res.ok, error: res.error };
 }
 
 async function createServer() {
@@ -888,11 +886,17 @@ async function createServer() {
       }
       await Promise.all(
         Array.from(posPairs.entries()).map(async ([k, item]) => {
-          const { candles } = await getMarketCandles(item.symbol, item.timeframe, item.marketMode, 120);
+          const { candles, source } = await getMarketCandles(
+            item.symbol,
+            item.timeframe,
+            item.marketMode,
+            120,
+          );
           const atrSeries = calcATR(candles, 14);
           const atr = atrSeries[candles.length - 1] ?? 0;
           barsByPositionKey.set(k, {
             atr: Number.isFinite(atr) ? atr : 0,
+            source,
             bars: candles.map((c) => ({
               openTime: c.openTime,
               closeTime: c.closeTime,

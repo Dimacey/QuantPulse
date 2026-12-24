@@ -698,7 +698,12 @@ function QuantPulseApp() {
       };
       setAlertLog((prev) => [logItem, ...prev].slice(0, 80));
 
-      if (!manual && cfg.autoPaperTrade && !serverAutonomousRef.current.enabled) {
+      if (
+        !manual &&
+        cfg.autoPaperTrade &&
+        !serverAutonomousRef.current.enabled &&
+        sig.dataSource !== 'offline_sim'
+      ) {
         const currentPortfolio = portfolioRef.current;
         const nowTs = Date.now();
         const ks = evaluateKillSwitch(currentPortfolio, cfg, nowTs);
@@ -806,6 +811,7 @@ function QuantPulseApp() {
           const sig = sigMap.get(pos.symbol);
           if (
             !sig ||
+            sig.dataSource === 'offline_sim' ||
             sig.marketMode !== pos.marketMode ||
             (pos.timeframe && pos.timeframe !== sig.timeframe)
           ) {
@@ -923,10 +929,11 @@ function QuantPulseApp() {
             );
             if (!resp.ok) return;
             const data = (await resp.json()) as {
+              source?: string;
               atr?: number;
               bars?: Array<{ openTime: number; closeTime: number; high: number; low: number; close: number }>;
             };
-            if (Array.isArray(data.bars) && data.bars.length > 0) {
+            if (data.source !== 'offline_sim' && Array.isArray(data.bars) && data.bars.length > 0) {
               barsByKey.set(k, { atr: data.atr ?? 0, bars: data.bars });
             }
           } catch {

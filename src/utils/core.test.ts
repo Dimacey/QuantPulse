@@ -15,6 +15,7 @@ import {
   normalizeAutonomousState,
   runAutonomousBotTick,
   sanitizeTabViews,
+  sendTelegramWithRetry,
   shouldPersistAwakeTickResult,
   shouldRunAwakeAutonomousCheck,
 } from './autonomousEngine';
@@ -55,6 +56,7 @@ import {
   evaluatePositionTick,
   openPaperPosition,
   sanitizeStrategyGeometry,
+  validateBarsForPosition,
   validateStrategyGeometry,
 } from './paperTrading';
 import {
@@ -1560,7 +1562,7 @@ test('runAutonomousBotTick відкриває 24/7 угоду, тримає cool
     marketMode: 'futures',
     timeframe: '1h',
     candles,
-    dataSource: 'offline_sim',
+    dataSource: 'binance_fapi',
     minConfidence: 68,
     useClosedCandle: true,
   });
@@ -2225,7 +2227,7 @@ test('runAutonomousBotTick, maskAutonomousStateForClient та mergeAlertLogs с�
     marketMode: 'futures',
     timeframe: '1h',
     candles,
-    dataSource: 'offline_sim',
+    dataSource: 'binance_fapi',
     useClosedCandle: true,
   });
 
@@ -2619,4 +2621,209 @@ test('buildTradeCloseAlert формує локальні та 24/7 записи 
   assert.equal(merged[0].id, cloudAlert.id);
   assert.equal(merged[1].id, localAlert.id);
 });
+
+test('runAutonomousBotTick при збої Binance (offline_sim) не закриває відкриту позицію і не відкриває 24/7 угод', () => {
+  const baseTime = 1_760_000_000_000;
+  const candlesReal = generateSyntheticCandles('ETHUSDT', '1h', 120, baseTime - 3_600_000);
+  const liveSig = analyzeConfluence({
+    symbol: 'ETHUSDT',
+    marketMode: 'futures',
+    timeframe: '1h',
+    candles: candlesReal,
+    dataSource: 'binance_fapi',
+    useClosedCandle: true,
+  });
+
+  const cfg: BotConfig = {
+    ...createInitialAutonomousState(baseTime).botConfig,
+    watchlist: ['ETHUSDT', 'BTCUSDT'],
+    timeframe: '1h',
+    autoPaperTrade: true,
+  };
+
+  // Відкрита реальна позиція ETHUSDT @ 1543.59 із TP2 = 1587.95 (як на бойовому скріні)
+  const opened = openPaperPosition(
+    { initialBalanceUsdt: 10_000, balanceUsdt: 10_000, positions: [], closedTrades: [] },
+    {
+      ...liveSig,
+      symbol: 'ETHUSDT',
+      direction: 'LONG',
+      lifecycle: 'CONFIRMED_LONG',
+      entryPrice: 1543.59,
+      stopLoss: 1521.89,
+      takeProfit1: 1568.27,
+      takeProfit2: 1587.95,
+    },
+    cfg,
+    baseTime,
+    0,
+  );
+  assert.ok(opened.position);
+
+  const state = createInitialAutonomousState(baseTime);
+  state.enabled = true;
+  state.botConfig = cfg;
+  state.portfolio = opened.portfolio;
+
+  // Імітуємо збій Binance: getMarketCandles повернув offline_sim зі старою синтетичною ціною ~3340–3480
+  const offlineBars = generateSyntheticCandles('ETHUSDT', '1h', 60, baseTime + 3_600_000).map((c) => ({
+    openTime: c.openTime,
+    closeTime: c.closeTime,
+    high: c.high,
+    low: c.low,
+    close: c.close,
+  }));
+
+  const offlineSignal: SignalAnalysis = {
+    ...liveSig,
+    symbol: 'BTCUSDT',
+    direction: 'LONG',
+    lifecycle: 'CONFIRMED_LONG',
+    confidenceScore: 84,
+    dataSource: 'offline_sim',
+    signalAgeBars: 0,
+    manipulationTrap: undefined,
+  };
+
+  const outageTick = runAutonomousBotTick({
+    state,
+    analyses: [
+      offlineSignal,
+      {
+        ...liveSig,
+        symbol: 'ETHUSDT',
+        direction: 'LONG',
+        lifecycle: 'CONFIRMED_LONG',
+        confidenceScore: 82,
+        dataSource: 'offline_sim',
+        price: 3480,
+        recentBars: offlineBars,
+      },
+    ],
+    barsByPositionKey: new Map([
+      [
+        'futures:ETHUSDT:1h',
+        {
+          atr: 20,
+          source: 'offline_sim',
+          bars: offlineBars,
+        },
+      ],
+    ]),
+    now: baseTime + 2 * 3_600_000,
+  });
+
+  // Відкрита позиція ETHUSDT утримана без змін, жодного фейкового TP2 або +125% MFE, 0 нових входів
+  assert.equal(outageTick.closedTrades.length, 0);
+  assert.equal(outageTick.openedPositions.length, 0);
+  assert.equal(outageTick.triggeredSignals.length, 0);
+  assert.equal(outageTick.nextState.portfolio.positions.length, 1);
+  assert.equal(outageTick.nextState.portfolio.positions[0].entryPrice, 1543.59);
+  assert.equal(outageTick.nextState.portfolio.positions[0].mfePct ?? 0, 0);
+  assert.ok(outageTick.notes.some((n) => n.includes('офлайн-режим') || n.includes('тимчасово недоступний')));
+});
+
+test('Sanity Guard (validateBarsForPosition і evaluatePositionTick) блокує викиди >35% і пропускає плавний тренд', () => {
+  const baseTime = 1_760_000_000_000;
+  const candles = generateSyntheticCandles('ETHUSDT', '1h', 80, baseTime);
+  const sig = analyzeConfluence({
+    symbol: 'ETHUSDT',
+    marketMode: 'futures',
+    timeframe: '1h',
+    candles,
+    dataSource: 'binance_fapi',
+    antiManipulationEnabled: false,
+  });
+  const cfg = createInitialAutonomousState(baseTime).botConfig;
+  const opened = openPaperPosition(
+    { initialBalanceUsdt: 10_000, balanceUsdt: 10_000, positions: [], closedTrades: [] },
+    {
+      ...sig,
+      symbol: 'ETHUSDT',
+      direction: 'LONG',
+      entryPrice: 1543.59,
+      stopLoss: 1521.89,
+      takeProfit1: 1568.27,
+      takeProfit2: 1587.95,
+    },
+    cfg,
+    baseTime,
+    0,
+  );
+  const pos = opened.position!;
+
+  // 1. Аномальний викид до 3480 (+125%) навіть із позначкою live-джерела блокується санітарним фільтром
+  const spikedBars = [
+    {
+      openTime: baseTime + 10_000,
+      closeTime: baseTime + 3_599_999,
+      high: 3480,
+      low: 3310,
+      close: 3420,
+    },
+  ];
+  assert.equal(validateBarsForPosition(pos, spikedBars).ok, false);
+  const blockedRes = evaluatePositionAcrossCandles(pos, spikedBars, cfg, 15, baseTime + 60_000);
+  assert.equal(blockedRes.anomalyBlocked, true);
+  assert.equal(blockedRes.closedTrades.length, 0);
+  assert.equal(blockedRes.updatedPos?.id, pos.id);
+
+  // 2. Поодинокий тик-викид до 3480 у evaluatePositionTick теж ігнорується
+  const spikedTick = evaluatePositionTick(pos, 3480, 1550, cfg, baseTime + 60_000, 15);
+  assert.equal(spikedTick.closedTrades.length, 0);
+  assert.equal(spikedTick.updatedPos?.mfePct ?? 0, 0);
+
+  // 3. Реальний плавний рух (покроково +1.5%..+3% до TP2) проходить без блокування
+  const normalBars = [
+    { openTime: baseTime + 10_000, closeTime: baseTime + 3_599_999, high: 1570, low: 1540, close: 1568 },
+    { openTime: baseTime + 3_600_000, closeTime: baseTime + 7_199_999, high: 1592, low: 1564, close: 1589 },
+  ];
+  assert.equal(validateBarsForPosition(pos, normalBars).ok, true);
+  const normalRes = evaluatePositionAcrossCandles(pos, normalBars, cfg, 15, baseTime + 7_300_000);
+  assert.equal(normalRes.anomalyBlocked, undefined);
+  assert.equal(normalRes.closedTrades.length, 2); // TP1_PARTIAL + TP2
+});
+
+test('sendTelegramWithRetry повторює тимчасові збої мережі/5xx та не повторює 400 Bad Request', async () => {
+  const token = '123456789:ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghi';
+  const chatId = '371195898';
+
+  // 1. Тимчасова мережева помилка на 1-й спробі, успіх на 2-й
+  let calls1 = 0;
+  const resTransient = await sendTelegramWithRetry({
+    botToken: token,
+    chatId,
+    htmlText: '<b>Test</b>',
+    retryDelayMs: 5,
+    maxAttempts: 2,
+    fetchImpl: (async () => {
+      calls1 += 1;
+      if (calls1 === 1) throw new Error('ECONNRESET');
+      return new Response(JSON.stringify({ ok: true }), { status: 200 });
+    }) as typeof fetch,
+  });
+  assert.equal(resTransient.ok, true);
+  assert.equal(resTransient.attempts, 2);
+  assert.equal(calls1, 2);
+
+  // 2. Постійна помилка 400 (невірний запит) не витрачає зайві спроби
+  let calls2 = 0;
+  const res400 = await sendTelegramWithRetry({
+    botToken: token,
+    chatId,
+    htmlText: '<b>Test</b>',
+    retryDelayMs: 5,
+    maxAttempts: 2,
+    fetchImpl: (async () => {
+      calls2 += 1;
+      return new Response(JSON.stringify({ ok: false, description: 'Bad Request: chat not found' }), {
+        status: 400,
+      });
+    }) as typeof fetch,
+  });
+  assert.equal(res400.ok, false);
+  assert.equal(res400.attempts, 1);
+  assert.equal(calls2, 1);
+});
+
 

@@ -505,6 +505,13 @@ export function evaluatePositionTick(
   now = Date.now(),
   currentAtr = 0,
 ): TickEvalResult {
+  if (isAnomalousTickPrice(rawPos, high, low)) {
+    return {
+      updatedPos: rawPos,
+      closedTrades: [],
+      releasedCapitalUsdt: 0,
+    };
+  }
   const pos = updatePositionExcursion(rawPos, high, low);
   // 1. Перевірка ліквідації (найконсервативніший пріоритет)
   if (pos.liquidationPrice !== null) {
@@ -717,6 +724,99 @@ export function applyEarlyBreakevenOnBarClose(
   };
 }
 
+export interface BarSanityResult {
+  ok: boolean;
+  reasonUk?: string;
+}
+
+/**
+ * Санітарний фільтр: блокує пошкоджені свічки, підміну базової ціни (наприклад, при офлайн-фолбеку)
+ * та нереалістичні одиничні шпильки/телепортації ціни >35% за один крок.
+ */
+export function validateBarsForPosition(
+  pos: PaperPosition,
+  bars: Array<{ openTime: number; closeTime: number; high: number; low: number; close: number }>,
+): BarSanityResult {
+  if (!Array.isArray(bars) || bars.length === 0) {
+    return { ok: false, reasonUk: `Порожні свічки для ${pos.symbol}` };
+  }
+  const checkpoint = pos.lastEvaluatedAt ?? pos.openedAt;
+  const relevant = [...bars]
+    .filter((b) => b.closeTime >= pos.openedAt && b.closeTime > checkpoint)
+    .sort((a, b) => a.openTime - b.openTime);
+  if (relevant.length === 0) {
+    return { ok: true };
+  }
+
+  const knownHigh = Math.max(pos.entryPrice, pos.highestPriceSeen || pos.entryPrice);
+  const knownLow = Math.min(pos.entryPrice, pos.lowestPriceSeen || pos.entryPrice);
+  if (!Number.isFinite(knownHigh) || !Number.isFinite(knownLow) || knownLow <= 0) {
+    return { ok: false, reasonUk: `Некоректна опорна ціна позиції ${pos.symbol}` };
+  }
+
+  const first = relevant[0];
+  if (
+    !Number.isFinite(first.high) ||
+    !Number.isFinite(first.low) ||
+    !Number.isFinite(first.close) ||
+    first.high <= 0 ||
+    first.low <= 0 ||
+    first.close <= 0 ||
+    first.high < first.low
+  ) {
+    return { ok: false, reasonUk: `Некоректні котирування свічки для ${pos.symbol}` };
+  }
+
+  if (first.high > knownHigh * 1.35 || first.low < knownLow * 0.65) {
+    return {
+      ok: false,
+      reasonUk: `Заблоковано аномальний викид ціни ${pos.symbol} (${first.high.toFixed(4)} проти ${knownHigh.toFixed(4)})`,
+    };
+  }
+
+  for (let i = 0; i < relevant.length; i++) {
+    const b = relevant[i];
+    if (
+      !Number.isFinite(b.high) ||
+      !Number.isFinite(b.low) ||
+      !Number.isFinite(b.close) ||
+      b.high <= 0 ||
+      b.low <= 0 ||
+      b.close <= 0 ||
+      b.high < b.low
+    ) {
+      return { ok: false, reasonUk: `Некоректні котирування свічки для ${pos.symbol}` };
+    }
+    if (b.high / b.low > 1.35) {
+      return {
+        ok: false,
+        reasonUk: `Заблоковано аномальний розкид свічки ${pos.symbol} (>35% за один бар)`,
+      };
+    }
+    if (i > 0) {
+      const prev = relevant[i - 1];
+      if (Math.abs(b.close - prev.close) / prev.close > 0.30) {
+        return {
+          ok: false,
+          reasonUk: `Заблоковано аномальний розрив ціни ${pos.symbol} між сусідніми барами (>30%)`,
+        };
+      }
+    }
+  }
+
+  return { ok: true };
+}
+
+export function isAnomalousTickPrice(pos: PaperPosition, high: number, low: number): boolean {
+  if (!Number.isFinite(high) || !Number.isFinite(low) || high <= 0 || low <= 0 || high < low) {
+    return true;
+  }
+  const knownHigh = Math.max(pos.entryPrice, pos.highestPriceSeen || pos.entryPrice);
+  const knownLow = Math.min(pos.entryPrice, pos.lowestPriceSeen || pos.entryPrice);
+  if (knownLow <= 0) return true;
+  return high > knownHigh * 1.35 || low < knownLow * 0.65 || high / low > 1.35;
+}
+
 /**
  * Послідовна перевірка активної позиції по реальних High/Low свічок,
  * включно зі свічками, пропущеними поки браузер був закритий.
@@ -732,7 +832,18 @@ export function evaluatePositionAcrossCandles(
   closedTrades: ClosedPaperTrade[];
   releasedCapitalUsdt: number;
   notes: string[];
+  anomalyBlocked?: boolean;
 } {
+  const sanity = validateBarsForPosition(pos, bars);
+  if (!sanity.ok) {
+    return {
+      updatedPos: pos,
+      closedTrades: [],
+      releasedCapitalUsdt: 0,
+      notes: sanity.reasonUk ? [sanity.reasonUk] : [],
+      anomalyBlocked: true,
+    };
+  }
   const checkpoint = pos.lastEvaluatedAt ?? pos.openedAt;
   const relevantBars = [...bars]
     .filter((b) => b.closeTime >= pos.openedAt && b.closeTime > checkpoint)
