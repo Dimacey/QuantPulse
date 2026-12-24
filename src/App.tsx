@@ -26,6 +26,7 @@ import {
   sendBrowserNotification,
 } from './utils/clientApi';
 import { mergeAlertLogs } from './utils/autonomousEngine';
+import { fetchDirectBinanceAnalysis } from './utils/binanceDirectFallback';
 import { recalcChannelPosition } from './utils/indicators';
 import {
   assessSignalCorrelation,
@@ -727,7 +728,10 @@ function QuantPulseApp() {
               res.updatedPos?.stopLoss !== pos.stopLoss ||
               res.updatedPos?.tp1Hit !== pos.tp1Hit ||
               res.updatedPos?.highestPriceSeen !== pos.highestPriceSeen ||
-              res.updatedPos?.lowestPriceSeen !== pos.lowestPriceSeen
+              res.updatedPos?.lowestPriceSeen !== pos.lowestPriceSeen ||
+              res.updatedPos?.lastBarOpenTime !== pos.lastBarOpenTime ||
+              res.updatedPos?.lastBarHigh !== pos.lastBarHigh ||
+              res.updatedPos?.lastBarLow !== pos.lastBarLow
             ) {
               changed = true;
             }
@@ -859,7 +863,10 @@ function QuantPulseApp() {
             res.updatedPos?.stopLoss !== pos.stopLoss ||
             res.updatedPos?.tp1Hit !== pos.tp1Hit ||
             res.updatedPos?.highestPriceSeen !== pos.highestPriceSeen ||
-            res.updatedPos?.lowestPriceSeen !== pos.lowestPriceSeen
+            res.updatedPos?.lowestPriceSeen !== pos.lowestPriceSeen ||
+            res.updatedPos?.lastBarOpenTime !== pos.lastBarOpenTime ||
+            res.updatedPos?.lastBarHigh !== pos.lastBarHigh ||
+            res.updatedPos?.lastBarLow !== pos.lastBarLow
           ) {
             changed = true;
           }
@@ -939,14 +946,32 @@ function QuantPulseApp() {
       });
       const data = (await resp.json()) as { signals?: SignalAnalysis[] };
       if (Array.isArray(data.signals)) {
+        const offlineList = data.signals.filter((s) => s.dataSource === 'offline_sim');
+        let resolvedSignals = data.signals;
+        if (offlineList.length > 0) {
+          const cfgSnap = { ...botConfigRef.current };
+          const upgrades = await Promise.all(
+            offlineList.map((s) =>
+              fetchDirectBinanceAnalysis({ symbol: s.symbol, config: cfgSnap, includeCandles: false }),
+            ),
+          );
+          const upMap = new Map<string, SignalAnalysis>();
+          for (const u of upgrades) {
+            if (u) upMap.set(u.symbol, u);
+          }
+          if (upMap.size > 0) {
+            resolvedSignals = data.signals.map((s) => upMap.get(s.symbol) ?? s);
+          }
+        }
+
         // Синхронно оновлюємо ref до перевірки кореляції, щоб прибрати гонку першого скану
-        signalsRef.current = data.signals;
-        setSignals(data.signals);
-        evaluatePortfolioWithSignals(data.signals);
+        signalsRef.current = resolvedSignals;
+        setSignals(resolvedSignals);
+        evaluatePortfolioWithSignals(resolvedSignals);
 
         const nextFreshMap: Record<string, SetupFreshnessInfo> = {};
         const nowTs = Date.now();
-        for (const sig of data.signals) {
+        for (const sig of resolvedSignals) {
           if (sig.lifecycle === 'CONFIRMED_LONG' || sig.lifecycle === 'CONFIRMED_SHORT') {
             nextFreshMap[sig.symbol] = evaluateSetupFreshness(sig, {
               resumeAfterGap: isGapResume,
@@ -957,12 +982,12 @@ function QuantPulseApp() {
         setFreshnessBySymbol(nextFreshMap);
         setLastScanWasResumeGap(isGapResume);
 
-        for (const sig of data.signals) {
+        for (const sig of resolvedSignals) {
           if (
             (sig.lifecycle === 'CONFIRMED_LONG' || sig.lifecycle === 'CONFIRMED_SHORT') &&
             sig.confidenceScore >= notificationsRef.current.minAlertConfidence
           ) {
-            dispatchSignalAlert(sig, false, data.signals, { resumeAfterGap: isGapResume });
+            dispatchSignalAlert(sig, false, resolvedSignals, { resumeAfterGap: isGapResume });
           }
         }
         resumeGapActiveRef.current = false;
@@ -990,11 +1015,13 @@ function QuantPulseApp() {
   const loadTerminalSymbol = useCallback(
     async (sym: string) => {
       setLoadingTerminal(true);
+      const reqMode = botConfig.marketMode;
+      const reqTf = botConfig.timeframe;
       try {
         const resp = await fetch(
           `/api/market/analysis?symbol=${encodeURIComponent(sym)}&marketMode=${
-            botConfig.marketMode
-          }&timeframe=${botConfig.timeframe}&minConfidence=${
+            reqMode
+          }&timeframe=${reqTf}&minConfidence=${
             botConfig.minConfidence
           }&cooldownMinutes=${botConfig.cooldownMinutes}&frvpPrecision=${
             botConfig.frvpPrecision ?? 'standard'
@@ -1007,6 +1034,21 @@ function QuantPulseApp() {
         const data = (await resp.json()) as SignalAnalysis;
         if (data?.symbol) {
           setTerminalAnalysis(data);
+          if (data.dataSource === 'offline_sim') {
+            const direct = await fetchDirectBinanceAnalysis({
+              symbol: sym,
+              config: { ...botConfigRef.current, marketMode: reqMode, timeframe: reqTf },
+              includeCandles: true,
+            });
+            if (
+              direct &&
+              selectedSymbolRef.current === sym &&
+              botConfigRef.current.marketMode === reqMode &&
+              botConfigRef.current.timeframe === reqTf
+            ) {
+              setTerminalAnalysis(direct);
+            }
+          }
         }
       } finally {
         setLoadingTerminal(false);
@@ -1228,6 +1270,27 @@ function QuantPulseApp() {
               signalsRef.current = cleanBatch;
               setSignals(cleanBatch);
               evaluatePortfolioWithSignals(cleanBatch);
+
+              const offlineItems = cleanBatch.filter((s) => s.dataSource === 'offline_sim');
+              if (offlineItems.length > 0) {
+                const cfgSnap = { ...botConfigRef.current };
+                void Promise.all(
+                  offlineItems.map((s) =>
+                    fetchDirectBinanceAnalysis({ symbol: s.symbol, config: cfgSnap, includeCandles: false }),
+                  ),
+                ).then((upgrades) => {
+                  const upMap = new Map<string, SignalAnalysis>();
+                  for (const u of upgrades) {
+                    if (u) upMap.set(u.symbol, u);
+                  }
+                  if (upMap.size === 0) return;
+                  setSignals((prev) => {
+                    const next = prev.map((item) => upMap.get(item.symbol) ?? item);
+                    signalsRef.current = next;
+                    return next;
+                  });
+                });
+              }
 
               const nextFreshMap: Record<string, SetupFreshnessInfo> = {};
               for (const sig of cleanBatch) {

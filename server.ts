@@ -125,6 +125,7 @@ interface LivePriceTick {
 }
 const klineCache = new Map<string, CachedCandles>();
 const liveTicks = new Map<string, LivePriceTick>();
+const symbolDataSources = new Map<string, DataSourceType>();
 
 function getFreshLiveTick(marketMode: MarketMode, symbol: string, maxAgeMs = 12_000): LivePriceTick | null {
   const tick = liveTicks.get(`${marketMode}:${symbol}`);
@@ -230,8 +231,10 @@ async function getMarketCandles(
   limit = 200,
 ): Promise<{ candles: Candle[]; source: DataSourceType }> {
   const key = `${marketMode}:${symbol}:${timeframe}:${limit}`;
+  const symKey = `${marketMode}:${symbol}`;
   const cached = klineCache.get(key);
   if (cached && Date.now() - cached.fetchedAt < 4_000) {
+    symbolDataSources.set(symKey, cached.source);
     return { candles: cached.candles, source: cached.source };
   }
 
@@ -245,6 +248,7 @@ async function getMarketCandles(
         if (Array.isArray(raw) && raw.length >= 60) {
           const candles = parseBinanceKlines(raw);
           klineCache.set(key, { candles, source: 'binance_fapi', fetchedAt: Date.now() });
+          symbolDataSources.set(symKey, 'binance_fapi');
           return { candles, source: 'binance_fapi' };
         }
       } catch {
@@ -259,6 +263,7 @@ async function getMarketCandles(
     if (Array.isArray(raw) && raw.length >= 60) {
       const candles = parseBinanceKlines(raw);
       klineCache.set(key, { candles, source: 'binance_vision', fetchedAt: Date.now() });
+      symbolDataSources.set(symKey, 'binance_vision');
       return { candles, source: 'binance_vision' };
     }
   } catch {
@@ -267,6 +272,7 @@ async function getMarketCandles(
 
   const fallback = generateSyntheticCandles(symbol, timeframe, limit, Date.now());
   klineCache.set(key, { candles: fallback, source: 'offline_sim', fetchedAt: Date.now() });
+  symbolDataSources.set(symKey, 'offline_sim');
   return { candles: fallback, source: 'offline_sim' };
 }
 
@@ -1237,11 +1243,14 @@ async function createServer() {
   const tickInterval = setInterval(() => {
     if (clientSessions.size === 0 || !liveTicksDirty || liveTicks.size === 0) return;
     liveTicksDirty = false;
-    const ticks = Array.from(liveTicks.values());
+    const ticks = Array.from(liveTicks.values()).filter(
+      (v) => symbolDataSources.get(`${v.marketMode}:${v.symbol}`) !== 'offline_sim',
+    );
     // Скидаємо накопичений high/low вікна на поточну ціну після відправлення батчу
     for (const [k, v] of liveTicks.entries()) {
       liveTicks.set(k, { ...v, high: v.price, low: v.price });
     }
+    if (ticks.length === 0) return;
     broadcastWs({
       type: 'price:ticks',
       timestamp: Date.now(),
@@ -1264,6 +1273,7 @@ async function createServer() {
       const now = Date.now();
       const stale = Array.from(pairs.entries())
         .filter(([k]) => {
+          if (symbolDataSources.get(k) === 'offline_sim') return false;
           const cur = liveTicks.get(k);
           return !cur || now - cur.ts > 2500;
         })

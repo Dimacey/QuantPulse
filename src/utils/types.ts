@@ -248,6 +248,9 @@ export interface PaperPosition {
   entryFeeUsdt: number;
   openedAt: number;
   lastEvaluatedAt?: number;
+  lastBarOpenTime?: number;
+  lastBarHigh?: number;
+  lastBarLow?: number;
   highestPriceSeen?: number;
   lowestPriceSeen?: number;
   maePct?: number;

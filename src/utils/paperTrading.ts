@@ -745,15 +745,43 @@ export function evaluatePositionAcrossCandles(
 
   for (const bar of relevantBars) {
     if (!cur) break;
-    // Для свічки, всередині якої позицію щойно відкрито, не беремо тіні до моменту входу
-    const isEntryBar = bar.openTime < cur.openedAt && bar.closeTime >= cur.openedAt;
-    const barHigh = isEntryBar ? Math.max(bar.close, cur.entryPrice) : bar.high;
-    const barLow = isEntryBar ? Math.min(bar.close, cur.entryPrice) : bar.low;
+    const prevPos: PaperPosition = cur;
+    // Для свічки, всередині якої позицію щойно відкрито, або яку ми вже оцінювали на цьому ТФ,
+    // не використовуємо застарілі тіні (до входу чи до підтягування SL/TP1/трейлінгу)
+    const isEntryBar = bar.openTime < prevPos.openedAt && bar.closeTime >= prevPos.openedAt;
+    const hasBarTracking = prevPos.lastBarOpenTime === bar.openTime;
+    const isLegacySameBar =
+      prevPos.lastBarOpenTime === undefined &&
+      checkpoint > bar.openTime &&
+      Boolean(prevPos.tp1Hit || prevPos.breakevenActive || prevPos.trailingActive);
+
+    let barHigh: number;
+    let barLow: number;
+    if (hasBarTracking) {
+      barHigh =
+        prevPos.lastBarHigh !== undefined && bar.high > prevPos.lastBarHigh
+          ? bar.high
+          : bar.close;
+      barLow =
+        prevPos.lastBarLow !== undefined && bar.low < prevPos.lastBarLow
+          ? bar.low
+          : bar.close;
+    } else if (isLegacySameBar) {
+      barHigh = bar.close;
+      barLow = bar.close;
+    } else if (isEntryBar) {
+      barHigh = Math.max(bar.close, prevPos.entryPrice);
+      barLow = Math.min(bar.close, prevPos.entryPrice);
+    } else {
+      barHigh = bar.high;
+      barLow = bar.low;
+    }
+
     const isBarClosed = bar.closeTime <= now;
     const evalTs = isBarClosed ? bar.closeTime : now;
 
     const tick = evaluatePositionTick(
-      cur,
+      prevPos,
       barHigh,
       barLow,
       config,
@@ -767,7 +795,22 @@ export function evaluatePositionAcrossCandles(
     if (tick.eventNote) {
       notes.push(tick.eventNote);
     }
-    cur = tick.updatedPos;
+    if (tick.updatedPos) {
+      cur = {
+        ...tick.updatedPos,
+        lastBarOpenTime: bar.openTime,
+        lastBarHigh:
+          hasBarTracking && prevPos.lastBarHigh !== undefined
+            ? Math.max(prevPos.lastBarHigh, bar.high)
+            : bar.high,
+        lastBarLow:
+          hasBarTracking && prevPos.lastBarLow !== undefined
+            ? Math.min(prevPos.lastBarLow, bar.low)
+            : bar.low,
+      };
+    } else {
+      cur = null;
+    }
 
     // Ранню БЗ перевіряємо тільки коли свічка справді вже закрилася
     if (cur && isBarClosed) {

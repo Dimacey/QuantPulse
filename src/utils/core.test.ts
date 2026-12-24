@@ -59,6 +59,7 @@ import {
   runPortfolioBacktest,
   runWalkForwardBacktest,
 } from './backtester';
+import { fetchDirectBinanceAnalysis, parseDirectBinanceKlines } from './binanceDirectFallback';
 import { applyLiveTickToCandles, isGridLabelClear, layoutAxisBadges, parseBinanceStreamTick } from './liveTicker';
 import {
   evaluateBrowserAutoEntryGate,
@@ -67,7 +68,7 @@ import {
   isSessionResumeGap,
   pruneCooldownMap,
 } from './setupFreshness';
-import type { BotConfig, ClosedPaperTrade, PortfolioState, SignalAnalysis } from './types';
+import type { BotConfig, ClosedPaperTrade, PaperPosition, PortfolioState, SignalAnalysis } from './types';
 
 test('resolveAiAccessPolicy: у development на ais-dev-* або localhost серверний ключ розблоковується автоматично', () => {
   const localRes = resolveAiAccessPolicy({
@@ -1260,6 +1261,16 @@ test('parseBinanceStreamTick і applyLiveTickToCandles розбирають @boo
   const offlineUntouched = applyLiveTickToCandles(bars, pumped * 1.8, pumped * 1.8, pumped * 1.8, 'offline_sim');
   assert.equal(offlineUntouched, bars);
   assert.equal(offlineUntouched[offlineUntouched.length - 1].close, prevClose);
+
+  assert.equal(typeof fetchDirectBinanceAnalysis, 'function');
+  const parsedDirect = parseDirectBinanceKlines([
+    [1797192000000, '144.68', '145.10', '144.20', '144.95', '3719.37', 1797195599999, '538410.48', 2565, '2126.69', '308000.1'],
+    ['bad', '0', '0', '0', '0', '0', 0],
+  ]);
+  assert.equal(parsedDirect.length, 1);
+  assert.equal(parsedDirect[0].open, 144.68);
+  assert.equal(parsedDirect[0].close, 144.95);
+  assert.equal(parsedDirect[0].quoteVolume, 538410.48);
 });
 
 test('layoutAxisBadges розводить сусідні плашки без накладання та зберігає точний lineY', () => {
@@ -2329,4 +2340,189 @@ test('runAutonomousBotTick, maskAutonomousStateForClient та mergeAlertLogs с�
   assert.equal(merged.find((x) => x.eventKind === 'auto_entry')?.telegramStatus, 'sent');
 });
 
+test('evaluatePositionAcrossCandles (LONG): не спрацьовує SL/трейлінг на старому Low поточної свічки після TP1 всередині тієї ж години', () => {
+  const cfg: BotConfig = {
+    watchlist: ['ARBUSDT'],
+    marketMode: 'futures',
+    timeframe: '1h',
+    minConfidence: 68,
+    cooldownMinutes: 30,
+    riskPerTradePct: 1.5,
+    leverage: 2,
+    autoBreakevenAtTp1: true,
+    partialTp1Enabled: true,
+    atrTrailingEnabled: true,
+    atrTrailingMult: 1.5,
+    autoPaperTrade: false,
+    bnbFeeDiscount: false,
+  };
+  const candles = generateSyntheticCandles('ARBUSDT', '1h', 80, 1_760_000_000_000);
+  const sig = analyzeConfluence({
+    symbol: 'ARBUSDT',
+    marketMode: 'futures',
+    timeframe: '1h',
+    candles,
+    dataSource: 'offline_sim',
+    antiManipulationEnabled: false,
+  });
 
+  const opened = openPaperPosition(
+    { initialBalanceUsdt: 10_000, balanceUsdt: 10_000, positions: [], closedTrades: [] },
+    {
+      ...sig,
+      direction: 'LONG',
+      entryPrice: 0.10752,
+      stopLoss: 0.10537,
+      takeProfit1: 0.11002,
+      takeProfit2: 0.11199,
+    },
+    cfg,
+    1_760_000_013_000, // відкрито о 08:00:13
+    0,
+  );
+  assert.ok(opened.position);
+  const barOpen = 1_760_003_600_000; // 09:00:00
+  const barClose = barOpen + 3_599_999; // 09:59:59.999
+  const atr = 0.00143;
+
+  // 1. О 09:05 на формуючій свічці low=0.1069 (ще до пробою TP1)
+  const tick1 = evaluatePositionAcrossCandles(
+    opened.position!,
+    [{ openTime: barOpen, closeTime: barClose, high: 0.1078, low: 0.1069, close: 0.1072 }],
+    cfg,
+    atr,
+    barOpen + 5 * 60_000,
+  );
+  assert.ok(tick1.updatedPos);
+  assert.equal(tick1.closedTrades.length, 0);
+  assert.equal(tick1.updatedPos!.lastBarOpenTime, barOpen);
+  assert.equal(tick1.updatedPos!.lastBarLow, 0.1069);
+
+  // 2. О 09:31:44 ціна пробиває TP1=0.11002 і підтягує SL (БЗ + ATR-трейлінг ~0.10790)
+  const tick2Tp1 = evaluatePositionAcrossCandles(
+    tick1.updatedPos!,
+    [{ openTime: barOpen, closeTime: barClose, high: 0.11005, low: 0.1069, close: 0.11005 }],
+    cfg,
+    atr,
+    barOpen + 31 * 60_000 + 44_000,
+  );
+  assert.equal(tick2Tp1.closedTrades.length, 1);
+  assert.equal(tick2Tp1.closedTrades[0].exitReason, 'TP1_PARTIAL');
+  assert.ok(tick2Tp1.updatedPos);
+  assert.ok(tick2Tp1.updatedPos!.stopLoss > 0.1078);
+
+  // 3. О 09:32:00 ціна тримається вище на 0.1104, а low свічки досі 0.1069 (з 09:05) -> НЕ має закрити по SL!
+  const tick3NextCron = evaluatePositionAcrossCandles(
+    tick2Tp1.updatedPos!,
+    [{ openTime: barOpen, closeTime: barClose, high: 0.1104, low: 0.1069, close: 0.1104 }],
+    cfg,
+    atr,
+    barOpen + 32 * 60_000,
+  );
+  assert.equal(tick3NextCron.closedTrades.length, 0);
+  assert.ok(tick3NextCron.updatedPos);
+  assert.ok(tick3NextCron.updatedPos!.stopLoss >= 0.1082);
+
+  // 4. Навіть після закриття тієї ж 1h свічки о 10:00:05 старий low=0.1069 не закриває угоду, якщо close=0.1112
+  const tick4AtClose = evaluatePositionAcrossCandles(
+    tick3NextCron.updatedPos!,
+    [{ openTime: barOpen, closeTime: barClose, high: 0.1115, low: 0.1069, close: 0.1112 }],
+    cfg,
+    atr,
+    barClose + 5_000,
+  );
+  assert.equal(tick4AtClose.closedTrades.length, 0);
+  assert.ok(tick4AtClose.updatedPos);
+
+  // 5. А якщо в новій свічці 10:00..11:00 ціна реально опускається під трейлінг-стоп — позиція закривається чисто
+  const nextBarOpen = barOpen + 3_600_000;
+  const tick5RealDrop = evaluatePositionAcrossCandles(
+    tick4AtClose.updatedPos!,
+    [{ openTime: nextBarOpen, closeTime: nextBarOpen + 3_599_999, high: 0.1112, low: 0.1085, close: 0.1086 }],
+    cfg,
+    atr,
+    nextBarOpen + 10 * 60_000,
+  );
+  assert.equal(tick5RealDrop.updatedPos, null);
+  assert.equal(tick5RealDrop.closedTrades.length, 1);
+  assert.equal(tick5RealDrop.closedTrades[0].exitReason, 'STOP_LOSS');
+});
+
+test('evaluatePositionAcrossCandles (SHORT і legacy-позиція): симетрично ігнорує старий High до TP1 і дотримується close при реальному відкаті', () => {
+  const cfg: BotConfig = {
+    watchlist: ['ETHUSDT'],
+    marketMode: 'futures',
+    timeframe: '1h',
+    minConfidence: 68,
+    cooldownMinutes: 30,
+    riskPerTradePct: 1.5,
+    leverage: 3,
+    autoBreakevenAtTp1: true,
+    partialTp1Enabled: true,
+    atrTrailingEnabled: true,
+    atrTrailingMult: 1.5,
+    autoPaperTrade: false,
+    bnbFeeDiscount: false,
+  };
+  const candles = generateSyntheticCandles('ETHUSDT', '1h', 80, 1_760_000_000_000);
+  const sig = analyzeConfluence({
+    symbol: 'ETHUSDT',
+    marketMode: 'futures',
+    timeframe: '1h',
+    candles,
+    dataSource: 'offline_sim',
+    antiManipulationEnabled: false,
+  });
+
+  const opened = openPaperPosition(
+    { initialBalanceUsdt: 10_000, balanceUsdt: 10_000, positions: [], closedTrades: [] },
+    {
+      ...sig,
+      direction: 'SHORT',
+      entryPrice: 2000,
+      stopLoss: 2030,
+      takeProfit1: 1964,
+      takeProfit2: 1936,
+    },
+    cfg,
+    1_760_000_000_000,
+    0,
+  );
+  assert.ok(opened.position);
+  const barOpen = 1_760_003_600_000;
+  const barClose = barOpen + 3_599_999;
+
+  // Симулюємо legacy-позицію (без lastBarOpenTime), де TP1 вже спрацював усередині поточної години о barOpen+20м
+  const legacyAfterTp1: PaperPosition = {
+    ...opened.position!,
+    tp1Hit: true,
+    breakevenActive: true,
+    trailingActive: true,
+    stopLoss: 1994,
+    lastEvaluatedAt: barOpen + 20 * 60_000,
+  };
+
+  // На наступному тику high свічки досі 2010 (з початку години), але поточна ціна close=1960 -> не має вибити по 1994!
+  const stayOpen = evaluatePositionAcrossCandles(
+    legacyAfterTp1,
+    [{ openTime: barOpen, closeTime: barClose, high: 2010, low: 1958, close: 1960 }],
+    cfg,
+    20,
+    barOpen + 25 * 60_000,
+  );
+  assert.equal(stayOpen.closedTrades.length, 0);
+  assert.ok(stayOpen.updatedPos);
+  assert.equal(stayOpen.updatedPos!.lastBarOpenTime, barOpen);
+
+  // Якщо ж close реально повернувся вище трейлінг-стопу (1995 > 1994), позиція закривається
+  const realBounceStop = evaluatePositionAcrossCandles(
+    stayOpen.updatedPos!,
+    [{ openTime: barOpen, closeTime: barClose, high: 2010, low: 1958, close: 1995 }],
+    cfg,
+    20,
+    barOpen + 30 * 60_000,
+  );
+  assert.equal(realBounceStop.updatedPos, null);
+  assert.equal(realBounceStop.closedTrades.length, 1);
+  assert.equal(realBounceStop.closedTrades[0].exitReason, 'STOP_LOSS');
+});
