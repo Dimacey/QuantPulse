@@ -253,7 +253,7 @@ export function SimulatorView({
               <div className="rounded bg-emerald-500/10 border border-emerald-500/25 px-2 py-1 text-[11px] text-emerald-700 dark:text-emerald-300">
                 {server247Locked
                   ? '24/7 сервер активний (автовходи виконує сервер). Введіть CRON_SECRET у «Сповіщеннях», щоб бачити серверні позиції тут.'
-                  : '24/7 сервер активний: нові автовходи виконує сервер без дублів у браузері.'}
+                  : '24/7 сервер активний: входи, трейлінг і закриття угод веде сервер без розбіжностей у браузері.'}
               </div>
             )}
             <label className="flex items-center justify-between gap-2 cursor-pointer">

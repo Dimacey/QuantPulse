@@ -699,7 +699,7 @@ export function NotificationsView({
               Журнал сповіщень ({alertLog.length})
             </h3>
             <p className="text-[11px] text-slate-500 dark:text-slate-400">
-              Обʼєднана стрічка браузерних сигналів та автономних 24/7 входів і виходів із хмарного сховища
+              Обʼєднана стрічка браузерних сигналів, локальних закриттів і 24/7 угод із хмарного сховища
             </p>
           </div>
           {alertLog.length > 0 && (
@@ -724,7 +724,7 @@ export function NotificationsView({
 
         {alertLog.length === 0 ? (
           <div className="p-6 text-center text-xs text-slate-500 dark:text-slate-400">
-            Підтверджених сигналів і 24/7 угод поки немає. Щойно алгоритм зафіксує вхід або вихід, запис зʼявиться тут.
+            Підтверджених сигналів і закритих угод поки немає. Щойно алгоритм зафіксує вхід або вихід, запис зʼявиться тут.
           </div>
         ) : (
           <div className="divide-y divide-slate-200 dark:divide-slate-800/70 text-xs">
@@ -761,7 +761,7 @@ export function NotificationsView({
                               : 'border-rose-500/40 bg-rose-500/10 text-rose-600 dark:text-rose-300'
                           }`}
                         >
-                          24/7 Вихід · {a.exitReason ?? 'CLOSED'}
+                          {isCloud ? '24/7 Вихід' : 'Локальний вихід'} · {a.exitReason ?? 'CLOSED'}
                         </span>
                       )}
 

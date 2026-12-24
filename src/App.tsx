@@ -25,7 +25,11 @@ import {
   playSignalChime,
   sendBrowserNotification,
 } from './utils/clientApi';
-import { mergeAlertLogs } from './utils/autonomousEngine';
+import {
+  buildTradeCloseAlert,
+  isServerPortfolioAuthoritative,
+  mergeAlertLogs,
+} from './utils/autonomousEngine';
 import { fetchDirectBinanceAnalysis } from './utils/binanceDirectFallback';
 import { recalcChannelPosition } from './utils/indicators';
 import {
@@ -258,12 +262,23 @@ function QuantPulseApp() {
   const livePricesRef = useRef(livePrices);
   const selectedSymbolRef = useRef(selectedSymbol);
   const lastLiveTickAtRef = useRef(0);
+  const prevClosedIdsRef = useRef<Set<string>>(new Set(portfolio.closedTrades.map((t) => t.id)));
   botConfigRef.current = botConfig;
   notificationsRef.current = notifications;
   signalsRef.current = signals;
   portfolioRef.current = portfolio;
   livePricesRef.current = livePrices;
   selectedSymbolRef.current = selectedSymbol;
+
+  const markClosedTradesSeen = useCallback((closedTrades: PortfolioState['closedTrades'], replace = false) => {
+    if (replace) {
+      prevClosedIdsRef.current = new Set(closedTrades.map((t) => t.id));
+      return;
+    }
+    for (const t of closedTrades) {
+      prevClosedIdsRef.current.add(t.id);
+    }
+  }, []);
 
   const positionSymbolsKey = Array.from(
     new Set(portfolio.positions.map((p) => `${p.marketMode}:${p.symbol}:${p.timeframe ?? ''}`)),
@@ -317,6 +332,27 @@ function QuantPulseApp() {
       // ігноруємо
     }
   }, [alertLog]);
+
+  // Локальні автоматичні закриття угод записуємо в «Журнал сповіщень», коли користувач працює без 24/7-сервера
+  useEffect(() => {
+    const unseen = portfolio.closedTrades.filter((t) => !prevClosedIdsRef.current.has(t.id));
+    if (unseen.length === 0) return;
+    for (const t of unseen) {
+      prevClosedIdsRef.current.add(t.id);
+    }
+    if (isServerPortfolioAuthoritative(serverAutonomousRef.current)) {
+      return;
+    }
+    const closeAlerts = unseen.map((t) =>
+      buildTradeCloseAlert(t, {
+        source: 'app',
+        channels: ['app'],
+        telegramStatus: 'skipped',
+        defaultTimeframe: botConfigRef.current.timeframe,
+      }),
+    );
+    setAlertLog((prev) => mergeAlertLogs(prev, closeAlerts, 100));
+  }, [portfolio.closedTrades]);
 
   // Перевірка стану середовища (Guest Strict / Dev Auto-Unlock)
   useEffect(() => {
@@ -383,15 +419,19 @@ function QuantPulseApp() {
     async (syncNewerPortfolio = false, forcePortfolioSync = false) => {
       const secret = notificationsRef.current.cronWebhookSecret.trim();
       const headers: Record<string, string> = secret ? { 'x-cron-secret': secret } : {};
+      const markChecked = () => {
+        serverAutonomousRef.current = { ...serverAutonomousRef.current, checked: true };
+        setServerAutonomous((prev) => (prev.checked ? prev : { ...prev, checked: true }));
+      };
       try {
         const resp = await fetch('/api/bot/autonomous/status', { headers });
         if (!resp.ok) {
-          setServerAutonomous((prev) => ({ ...prev, checked: true }));
+          markChecked();
           return;
         }
         const data = (await resp.json()) as AutonomousStatusResponse;
         if (!data?.ok) {
-          setServerAutonomous((prev) => ({ ...prev, checked: true }));
+          markChecked();
           return;
         }
         applyAutonomousStatusMeta(data);
@@ -407,20 +447,60 @@ function QuantPulseApp() {
             data.portfolio.positions.length > 0 ||
             data.portfolio.closedTrades.length > portfolioRef.current.closedTrades.length)
         ) {
-          setPortfolio({ ...DEFAULT_PORTFOLIO, ...data.portfolio });
+          const nextPortfolio = { ...DEFAULT_PORTFOLIO, ...data.portfolio };
+          markClosedTradesSeen(nextPortfolio.closedTrades, true);
+          setPortfolio(nextPortfolio);
         }
       } catch {
-        setServerAutonomous((prev) => ({ ...prev, checked: true }));
+        markChecked();
       }
     },
-    [applyAutonomousStatusMeta],
+    [applyAutonomousStatusMeta, markClosedTradesSeen],
   );
 
   const handleAutonomousStatusUpdated = useCallback(
     (status: AutonomousStatusResponse) => {
       applyAutonomousStatusMeta(status);
       if (status.authorized && status.enabled && status.portfolio) {
-        setPortfolio({ ...DEFAULT_PORTFOLIO, ...status.portfolio });
+        const nextPortfolio = { ...DEFAULT_PORTFOLIO, ...status.portfolio };
+        markClosedTradesSeen(nextPortfolio.closedTrades, true);
+        setPortfolio(nextPortfolio);
+      }
+    },
+    [applyAutonomousStatusMeta, markClosedTradesSeen],
+  );
+
+  const pushServerPortfolioSync = useCallback(
+    async (
+      nextPortfolio: PortfolioState,
+      options?: { appendAlertEvents?: AlertLogItem[]; resetPortfolio?: boolean },
+    ) => {
+      if (!isServerPortfolioAuthoritative(serverAutonomousRef.current)) return;
+      const secret = notificationsRef.current.cronWebhookSecret.trim();
+      const headers: Record<string, string> = {
+        'Content-Type': 'application/json',
+        ...(secret ? { 'x-cron-secret': secret } : {}),
+      };
+      try {
+        const resp = await fetch('/api/bot/autonomous/sync', {
+          method: 'POST',
+          headers,
+          body: JSON.stringify({
+            syncPortfolioFromClient: options?.resetPortfolio !== true,
+            resetPortfolio: options?.resetPortfolio === true,
+            portfolio: nextPortfolio,
+            ...(options?.appendAlertEvents && options.appendAlertEvents.length > 0
+              ? { appendAlertEvents: options.appendAlertEvents }
+              : {}),
+          }),
+        });
+        if (!resp.ok) return;
+        const data = (await resp.json()) as AutonomousStatusResponse;
+        if (data?.ok) {
+          applyAutonomousStatusMeta(data);
+        }
+      } catch {
+        // ігноруємо тимчасовий збій мережі
       }
     },
     [applyAutonomousStatusMeta],
@@ -461,6 +541,17 @@ function QuantPulseApp() {
       window.removeEventListener('beforeunload', handleBeforeUnload);
     };
   }, [syncAutonomousStatus]);
+
+  // Періодична синхронізація портфеля й журналу з 24/7 сервером на випадок пропущеного WS-кадру
+  useEffect(() => {
+    if (!serverAutonomous.enabled || !serverAutonomous.authorized) return;
+    const pollTimer = setInterval(() => {
+      if (document.visibilityState === 'visible') {
+        void syncAutonomousStatus(true, true);
+      }
+    }, 30_000);
+    return () => clearInterval(pollTimer);
+  }, [serverAutonomous.enabled, serverAutonomous.authorized, syncAutonomousStatus]);
 
   // Легка безкукова аналітика переглядів вкладок SPA
   const switchTab = (tab: ActiveTab) => {
@@ -691,10 +782,16 @@ function QuantPulseApp() {
     [showToast],
   );
 
-  // Оцінка активних позицій симулятора по реальних High/Low свічок і поточній ціні
+  // Оцінка активних позицій симулятора по реальних High/Low свічок і поточній ціні (лише у локальному режимі)
   const evaluatePortfolioWithSignals = useCallback(
     (batch: SignalAnalysis[]) => {
-      if (batch.length === 0) return;
+      if (
+        batch.length === 0 ||
+        !serverAutonomousRef.current.checked ||
+        isServerPortfolioAuthoritative(serverAutonomousRef.current)
+      ) {
+        return;
+      }
       const sigMap = new Map(batch.map((s) => [s.symbol, s]));
       const eventsToToast: Array<{ title: string; body: string }> = [];
 
@@ -792,10 +889,12 @@ function QuantPulseApp() {
     [showToast],
   );
 
-  // Уніфікований механізм наздоганяючої та фонової перевірки позицій по їхньому власному таймфрейму
+  // Уніфікований механізм наздоганяючої та фонової перевірки позицій по їхньому власному таймфрейму (лише локально)
   const syncPositionsViaCatchup = useCallback(
     async (positionsToSync: PortfolioState['positions'], toastTitle: string, limit = 500) => {
       if (positionsToSync.length === 0) return;
+      await autonomousStatusReadyRef.current;
+      if (isServerPortfolioAuthoritative(serverAutonomousRef.current)) return;
       const uniqueKeys = new Map<
         string,
         { symbol: string; marketMode: 'spot' | 'futures'; timeframe: string }
@@ -836,7 +935,7 @@ function QuantPulseApp() {
         }),
       );
 
-      if (barsByKey.size === 0) return;
+      if (barsByKey.size === 0 || isServerPortfolioAuthoritative(serverAutonomousRef.current)) return;
       const toasts: string[] = [];
       setPortfolio((prev) => {
         if (prev.positions.length === 0) return prev;
@@ -1188,64 +1287,69 @@ function QuantPulseApp() {
               return { ...prev, price: tk.price, candles: nextCandles, priceChannel: nextChannel };
             });
 
-            // Миттєва перевірка відкритих угод з точністю до 1с (SL/TP1/TP2/ліквідація + MAE/MFE)
-            const atrBySymbol = new Map(signalsRef.current.map((s) => [s.symbol, s.atr]));
-            const liveEvents: string[] = [];
-            setPortfolio((prev) => {
-              if (prev.positions.length === 0) return prev;
-              let changed = false;
-              let balanceUsdt = prev.balanceUsdt;
-              const nextPositions = [];
-              const newClosed = [];
+            // Миттєва перевірка відкритих угод з точністю до 1с — лише коли браузер працює без 24/7-сервера
+            if (
+              serverAutonomousRef.current.checked &&
+              !isServerPortfolioAuthoritative(serverAutonomousRef.current)
+            ) {
+              const atrBySymbol = new Map(signalsRef.current.map((s) => [s.symbol, s.atr]));
+              const liveEvents: string[] = [];
+              setPortfolio((prev) => {
+                if (prev.positions.length === 0) return prev;
+                let changed = false;
+                let balanceUsdt = prev.balanceUsdt;
+                const nextPositions = [];
+                const newClosed = [];
 
-              for (const pos of prev.positions) {
-                const posKey = `${pos.marketMode}:${pos.symbol}`;
-                const tk = offlineKeys.has(posKey) ? undefined : tickMap.get(posKey);
-                if (!tk) {
-                  nextPositions.push(pos);
-                  continue;
+                for (const pos of prev.positions) {
+                  const posKey = `${pos.marketMode}:${pos.symbol}`;
+                  const tk = offlineKeys.has(posKey) ? undefined : tickMap.get(posKey);
+                  if (!tk) {
+                    nextPositions.push(pos);
+                    continue;
+                  }
+                  const atr = atrBySymbol.get(pos.symbol) ?? 0;
+                  const tickRes = evaluatePositionTick(
+                    pos,
+                    tk.high,
+                    tk.low,
+                    botConfigRef.current,
+                    tk.ts,
+                    atr,
+                  );
+                  if (
+                    tickRes.closedTrades.length > 0 ||
+                    tickRes.updatedPos?.stopLoss !== pos.stopLoss ||
+                    tickRes.updatedPos?.tp1Hit !== pos.tp1Hit ||
+                    tickRes.updatedPos?.highestPriceSeen !== pos.highestPriceSeen ||
+                    tickRes.updatedPos?.lowestPriceSeen !== pos.lowestPriceSeen
+                  ) {
+                    changed = true;
+                  }
+                  if (tickRes.closedTrades.length > 0) {
+                    balanceUsdt += tickRes.releasedCapitalUsdt;
+                    newClosed.push(...tickRes.closedTrades);
+                  }
+                  if (tickRes.eventNote) {
+                    liveEvents.push(tickRes.eventNote);
+                  }
+                  if (tickRes.updatedPos) {
+                    nextPositions.push(tickRes.updatedPos);
+                  }
                 }
-                const atr = atrBySymbol.get(pos.symbol) ?? 0;
-                const tickRes = evaluatePositionTick(
-                  pos,
-                  tk.high,
-                  tk.low,
-                  botConfigRef.current,
-                  tk.ts,
-                  atr,
-                );
-                if (
-                  tickRes.closedTrades.length > 0 ||
-                  tickRes.updatedPos?.stopLoss !== pos.stopLoss ||
-                  tickRes.updatedPos?.tp1Hit !== pos.tp1Hit ||
-                  tickRes.updatedPos?.highestPriceSeen !== pos.highestPriceSeen ||
-                  tickRes.updatedPos?.lowestPriceSeen !== pos.lowestPriceSeen
-                ) {
-                  changed = true;
-                }
-                if (tickRes.closedTrades.length > 0) {
-                  balanceUsdt += tickRes.releasedCapitalUsdt;
-                  newClosed.push(...tickRes.closedTrades);
-                }
-                if (tickRes.eventNote) {
-                  liveEvents.push(tickRes.eventNote);
-                }
-                if (tickRes.updatedPos) {
-                  nextPositions.push(tickRes.updatedPos);
-                }
+
+                if (!changed) return prev;
+                return {
+                  ...prev,
+                  balanceUsdt,
+                  positions: nextPositions,
+                  closedTrades: [...newClosed.reverse(), ...prev.closedTrades].slice(0, 200),
+                };
+              });
+
+              for (const note of liveEvents.slice(0, 2)) {
+                showToast('Live 1с виконання', note);
               }
-
-              if (!changed) return prev;
-              return {
-                ...prev,
-                balanceUsdt,
-                positions: nextPositions,
-                closedTrades: [...newClosed.reverse(), ...prev.closedTrades].slice(0, 200),
-              };
-            });
-
-            for (const note of liveEvents.slice(0, 2)) {
-              showToast('Live 1с виконання', note);
             }
           } else if (msg.type === 'scanner:batch' && Array.isArray(msg.signals)) {
             if (Date.now() - lastLiveTickAtRef.current > 20_000) {
@@ -1422,7 +1526,7 @@ function QuantPulseApp() {
     }
 
     const res = openPaperPosition(
-      portfolio,
+      portfolioRef.current,
       sig,
       botConfig,
       Date.now(),
@@ -1434,6 +1538,7 @@ function QuantPulseApp() {
       return;
     }
     setPortfolio(res.portfolio);
+    void pushServerPortfolioSync(res.portfolio);
     showToast(
       `Відкрито ${res.position?.direction} ${sig.symbol}`,
       `Маржа ${res.position?.marginUsdt.toFixed(2)} USDT · Плече ${res.position?.leverage}x${corrNote}`,
@@ -1441,24 +1546,35 @@ function QuantPulseApp() {
   };
 
   const handleClosePosition = (posId: string, markPrice: number) => {
-    const res = closePositionManually(portfolio, posId, markPrice, botConfig);
+    const res = closePositionManually(portfolioRef.current, posId, markPrice, botConfigRef.current);
+    if (!res.closedTrade) return;
+    const closeAlert = buildTradeCloseAlert(res.closedTrade, {
+      source: 'app',
+      channels: ['app'],
+      telegramStatus: 'skipped',
+      defaultTimeframe: botConfigRef.current.timeframe,
+    });
+    prevClosedIdsRef.current.add(res.closedTrade.id);
     setPortfolio(res.portfolio);
-    if (res.closedTrade) {
-      showToast(
-        `Позицію ${res.closedTrade.symbol} закрито`,
-        `Чистий результат: ${res.closedTrade.netPnlUsdt.toFixed(2)} USDT`,
-      );
-    }
+    setAlertLog((prev) => mergeAlertLogs(prev, [closeAlert], 100));
+    void pushServerPortfolioSync(res.portfolio, { appendAlertEvents: [closeAlert] });
+    showToast(
+      `Позицію ${res.closedTrade.symbol} закрито`,
+      `Чистий результат: ${res.closedTrade.netPnlUsdt.toFixed(2)} USDT`,
+    );
   };
 
   const handleUpdateTradeNote = (tradeId: string, note: string) => {
     const cleanNote = note.trim().slice(0, 180);
-    setPortfolio((prev) => ({
-      ...prev,
-      closedTrades: prev.closedTrades.map((t) =>
+    const prevPortfolio = portfolioRef.current;
+    const nextPortfolio: PortfolioState = {
+      ...prevPortfolio,
+      closedTrades: prevPortfolio.closedTrades.map((t) =>
         t.id === tradeId ? { ...t, journalNote: cleanNote || undefined } : t,
       ),
-    }));
+    };
+    setPortfolio(nextPortfolio);
+    void pushServerPortfolioSync(nextPortfolio);
   };
 
   const handleSelectSymbol = (sym: string) => {
@@ -1634,16 +1750,20 @@ function QuantPulseApp() {
             onClosePosition={handleClosePosition}
             onUpdateTradeNote={handleUpdateTradeNote}
             onResumeAutoTrade={() => {
-              setPortfolio((prev) => ({
-                ...prev,
+              const resumedPortfolio: PortfolioState = {
+                ...portfolioRef.current,
                 autoTradePausedUntil: null,
                 autoTradePauseReason: null,
                 killSwitchResetAt: Date.now(),
-              }));
+              };
+              setPortfolio(resumedPortfolio);
+              void pushServerPortfolioSync(resumedPortfolio);
               showToast('Автоторгівлю відновлено', 'Захисний Kill-Switch скинуто до нового відліку.');
             }}
             onResetPortfolio={() => {
+              markClosedTradesSeen(DEFAULT_PORTFOLIO.closedTrades, true);
               setPortfolio(DEFAULT_PORTFOLIO);
+              void pushServerPortfolioSync(DEFAULT_PORTFOLIO, { resetPortfolio: true });
               showToast('Баланс відновлено', 'Віртуальний депозит скинуто до 10 000 USDT.');
             }}
           />
@@ -1658,7 +1778,11 @@ function QuantPulseApp() {
             onUpdateNotifications={setNotifications}
             onAutonomousStatusUpdated={handleAutonomousStatusUpdated}
             onApplyServerState={(serverPortfolio, serverConfig) => {
-              if (serverPortfolio) setPortfolio({ ...DEFAULT_PORTFOLIO, ...serverPortfolio });
+              if (serverPortfolio) {
+                const nextPortfolio = { ...DEFAULT_PORTFOLIO, ...serverPortfolio };
+                markClosedTradesSeen(nextPortfolio.closedTrades, true);
+                setPortfolio(nextPortfolio);
+              }
               if (serverConfig) setBotConfig({ ...DEFAULT_CONFIG, ...serverConfig });
               showToast('Синхронізовано із сервером', 'Локальний симулятор оновлено даними з хмарного 24/7 сховища.');
             }}
@@ -1730,7 +1854,11 @@ function QuantPulseApp() {
         alertLog={alertLog}
         onImportAll={(payload) => {
           if (payload.botConfig) setBotConfig({ ...DEFAULT_CONFIG, ...payload.botConfig });
-          if (payload.portfolio) setPortfolio({ ...DEFAULT_PORTFOLIO, ...payload.portfolio });
+          if (payload.portfolio) {
+            const nextPortfolio = { ...DEFAULT_PORTFOLIO, ...payload.portfolio };
+            markClosedTradesSeen(nextPortfolio.closedTrades, true);
+            setPortfolio(nextPortfolio);
+          }
           if (payload.notifications)
             setNotifications({ ...DEFAULT_NOTIFICATIONS, ...payload.notifications });
           if (payload.alertLog) setAlertLog(payload.alertLog);

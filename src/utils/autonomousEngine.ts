@@ -230,6 +230,51 @@ export function formatAutonomousExitReasonUk(reason: ExitReason): string {
   }
 }
 
+export function isServerPortfolioAuthoritative(status: {
+  enabled?: boolean;
+  authorized?: boolean;
+}): boolean {
+  return Boolean(status.enabled && status.authorized);
+}
+
+export function buildTradeCloseAlert(
+  trade: ClosedPaperTrade,
+  options?: {
+    source?: 'cron' | 'app';
+    channels?: AlertLogItem['channels'];
+    telegramStatus?: AlertLogItem['telegramStatus'];
+    defaultTimeframe?: Timeframe;
+  },
+): AlertLogItem {
+  const source = options?.source ?? 'cron';
+  const isCloud = source === 'cron';
+  const sign = trade.netPnlUsdt >= 0 ? '+' : '';
+  const label = isCloud ? '24/7 Вихід' : 'Локальний вихід';
+  return {
+    id: `${isCloud ? 'srv_close_' : 'loc_close_'}${trade.id}`,
+    timestamp: trade.closedAt,
+    eventKind: 'trade_close',
+    symbol: trade.symbol,
+    marketMode: trade.marketMode,
+    timeframe: trade.timeframe ?? options?.defaultTimeframe ?? '1h',
+    direction: trade.direction,
+    confidenceScore: trade.confidenceScore,
+    entryPrice: trade.entryPrice,
+    stopLoss: trade.exitPrice,
+    takeProfit1: trade.exitPrice,
+    takeProfit2: trade.exitPrice,
+    exitPrice: trade.exitPrice,
+    exitReason: trade.exitReason,
+    netPnlUsdt: trade.netPnlUsdt,
+    pnlPct: trade.pnlPct,
+    marginUsdt: trade.marginUsdt,
+    leverage: trade.leverage,
+    channels: options?.channels ?? (isCloud ? ['cron'] : ['app']),
+    telegramStatus: options?.telegramStatus ?? 'skipped',
+    message: `${label} · ${formatAutonomousExitReasonUk(trade.exitReason)} · ${sign}${trade.netPnlUsdt.toFixed(2)} USDT (${sign}${trade.pnlPct.toFixed(2)}%)`,
+  };
+}
+
 export function sanitizeAlertEvents(raw: unknown): AlertLogItem[] {
   if (!Array.isArray(raw)) return [];
   return raw
@@ -613,30 +658,14 @@ export function runAutonomousBotTick(params: {
     : ['cron'];
 
   for (const t of closedTrades) {
-    const sign = t.netPnlUsdt >= 0 ? '+' : '';
-    newAlertEvents.push({
-      id: `srv_close_${t.id}`,
-      timestamp: t.closedAt,
-      eventKind: 'trade_close',
-      symbol: t.symbol,
-      marketMode: t.marketMode,
-      timeframe: t.timeframe ?? cfg.timeframe,
-      direction: t.direction,
-      confidenceScore: t.confidenceScore,
-      entryPrice: t.entryPrice,
-      stopLoss: t.exitPrice,
-      takeProfit1: t.exitPrice,
-      takeProfit2: t.exitPrice,
-      exitPrice: t.exitPrice,
-      exitReason: t.exitReason,
-      netPnlUsdt: t.netPnlUsdt,
-      pnlPct: t.pnlPct,
-      marginUsdt: t.marginUsdt,
-      leverage: t.leverage,
-      channels: defaultChannels,
-      telegramStatus: defaultTgStatus,
-      message: `24/7 Вихід · ${formatAutonomousExitReasonUk(t.exitReason)} · ${sign}${t.netPnlUsdt.toFixed(2)} USDT (${sign}${t.pnlPct.toFixed(2)}%)`,
-    });
+    newAlertEvents.push(
+      buildTradeCloseAlert(t, {
+        source: 'cron',
+        channels: defaultChannels,
+        telegramStatus: defaultTgStatus,
+        defaultTimeframe: cfg.timeframe,
+      }),
+    );
   }
 
   for (const sig of triggeredSignals) {

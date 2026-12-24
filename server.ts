@@ -13,8 +13,10 @@ import {
 } from './src/utils/aiAccessPolicy';
 import {
   maskAutonomousStateForClient,
+  mergeAlertLogs,
   mergeTabAnalytics,
   runAutonomousBotTick,
+  sanitizeAlertEvents,
   sanitizeBotConfig,
   sanitizePortfolioState,
   shouldPersistAwakeTickResult,
@@ -1747,6 +1749,19 @@ async function createServer() {
           nextPortfolio = sanitizePortfolioState(body.portfolio);
         }
 
+        let nextAlertEvents =
+          body.clearAlertEvents === true ? [] : (current.recentAlertEvents ?? []);
+        if (
+          body.clearAlertEvents !== true &&
+          Array.isArray(body.appendAlertEvents) &&
+          body.appendAlertEvents.length > 0
+        ) {
+          const incomingAlerts = sanitizeAlertEvents(body.appendAlertEvents);
+          if (incomingAlerts.length > 0) {
+            nextAlertEvents = mergeAlertLogs(nextAlertEvents, incomingAlerts, 100);
+          }
+        }
+
         const tabDeltas = snapshotPendingDeltas();
         const nextAnalytics = mergeTabAnalytics(current.analytics, tabDeltas, Date.now());
         const updated = {
@@ -1763,8 +1778,7 @@ async function createServer() {
           telegramBotToken: nextToken,
           telegramChatId: nextChatId,
           portfolio: nextPortfolio,
-          recentAlertEvents:
-            body.clearAlertEvents === true ? [] : (current.recentAlertEvents ?? []),
+          recentAlertEvents: nextAlertEvents,
           analytics: nextAnalytics,
           updatedAt: Date.now(),
         };

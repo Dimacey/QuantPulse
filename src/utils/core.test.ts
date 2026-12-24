@@ -6,7 +6,9 @@ import os from 'node:os';
 import path from 'node:path';
 import { isValidAsciiApiKey, resolveAiAccessPolicy } from './aiAccessPolicy';
 import {
+  buildTradeCloseAlert,
   createInitialAutonomousState,
+  isServerPortfolioAuthoritative,
   maskAutonomousStateForClient,
   mergeAlertLogs,
   mergeTabAnalytics,
@@ -47,6 +49,7 @@ import {
   buildJournalDiagnostics,
   calcLiquidationPrice,
   calcUnrealizedPnl,
+  closePositionManually,
   evaluateKillSwitch,
   evaluatePositionAcrossCandles,
   evaluatePositionTick,
@@ -2526,3 +2529,94 @@ test('evaluatePositionAcrossCandles (SHORT і legacy-позиція): симет
   assert.equal(realBounceStop.closedTrades.length, 1);
   assert.equal(realBounceStop.closedTrades[0].exitReason, 'STOP_LOSS');
 });
+
+test('isServerPortfolioAuthoritative вимикає локальний цикл лише коли 24/7 сервер активний і авторизований', () => {
+  assert.equal(isServerPortfolioAuthoritative({ enabled: true, authorized: true }), true);
+  assert.equal(isServerPortfolioAuthoritative({ enabled: true, authorized: false }), false);
+  assert.equal(isServerPortfolioAuthoritative({ enabled: false, authorized: true }), false);
+  assert.equal(isServerPortfolioAuthoritative({ enabled: false, authorized: false }), false);
+});
+
+test('buildTradeCloseAlert формує локальні та 24/7 записи виходу і зберігає їх у журналі без дублів', () => {
+  const cfg: BotConfig = {
+    watchlist: ['BNBUSDT'],
+    marketMode: 'futures',
+    timeframe: '1h',
+    minConfidence: 68,
+    cooldownMinutes: 60,
+    riskPerTradePct: 1.5,
+    leverage: 2,
+    autoBreakevenAtTp1: true,
+    partialTp1Enabled: true,
+    atrTrailingEnabled: true,
+    atrTrailingMult: 1.5,
+    autoPaperTrade: false,
+    bnbFeeDiscount: false,
+  };
+  const candles = generateSyntheticCandles('BNBUSDT', '1h', 80, 1_760_000_000_000);
+  const sig = analyzeConfluence({
+    symbol: 'BNBUSDT',
+    marketMode: 'futures',
+    timeframe: '1h',
+    candles,
+    dataSource: 'offline_sim',
+    antiManipulationEnabled: false,
+  });
+
+  const opened = openPaperPosition(
+    { initialBalanceUsdt: 10_000, balanceUsdt: 10_000, positions: [], closedTrades: [] },
+    {
+      ...sig,
+      direction: 'LONG',
+      entryPrice: 457.563,
+      stopLoss: 450,
+      takeProfit1: 463.043,
+      takeProfit2: 470,
+    },
+    cfg,
+    1_760_000_000_000,
+    0,
+  );
+  assert.ok(opened.position);
+
+  const manualClose = closePositionManually(
+    opened.portfolio,
+    opened.position!.id,
+    460.448,
+    cfg,
+    1_760_003_600_000,
+  );
+  assert.ok(manualClose.closedTrade);
+
+  const localAlert = buildTradeCloseAlert(manualClose.closedTrade!, {
+    source: 'app',
+    channels: ['app'],
+    telegramStatus: 'skipped',
+    defaultTimeframe: cfg.timeframe,
+  });
+  assert.equal(localAlert.id, `loc_close_${manualClose.closedTrade!.id}`);
+  assert.equal(localAlert.eventKind, 'trade_close');
+  assert.equal(localAlert.channels.includes('cron'), false);
+  assert.equal(localAlert.telegramStatus, 'skipped');
+  assert.ok(localAlert.message.startsWith('Локальний вихід · Закрито вручну'));
+
+  const cloudAlert = buildTradeCloseAlert(
+    { ...manualClose.closedTrade!, id: 'srv_trade_2', exitReason: 'STOP_LOSS', closedAt: 1_760_003_630_000 },
+    {
+      source: 'cron',
+      channels: ['cron', 'telegram'],
+      telegramStatus: 'sent',
+      defaultTimeframe: cfg.timeframe,
+    },
+  );
+  assert.equal(cloudAlert.id, 'srv_close_srv_trade_2');
+  assert.equal(cloudAlert.channels.includes('cron'), true);
+  assert.ok(cloudAlert.message.startsWith('24/7 Вихід · Stop-Loss / Трейлінг'));
+
+  // Повторне об'єднання не дублює записи і зберігає як локальні, так і 24/7 закриття навіть у межах 90с
+  const merged = mergeAlertLogs([localAlert], [cloudAlert, localAlert], 100);
+  assert.equal(merged.length, 2);
+  assert.equal(merged[0].id, cloudAlert.id);
+  assert.equal(merged[1].id, localAlert.id);
+});
+
